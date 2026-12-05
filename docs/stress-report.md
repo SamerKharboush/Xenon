@@ -297,3 +297,50 @@ trade-off.
 Pocket-TTS: `sherpa-onnx` 2.0.1 **does** support it
 (`OfflineTtsPocketModelConfig`, package `sherpa-onnx-pocket-tts-int8-2026-01-26`).
 Not integrated — noted only, per the brief.
+
+## Reflex tier (Mac Pro, Ivy Bridge)
+
+Date: 2026-12-05. Machine: Intel Xeon E5-2697 v2 (Ivy Bridge-EP), 12 threads,
+no AVX2/FMA (AVX1.0 + F16C) → CPU profile `x86-avx`. Engine pack
+`xenon-engine-b12977-x86_64` (llama.cpp b12977, `GGML_CPU_ALL_VARIANTS`,
+`--device none`). Harness: `scripts/stress/reflex-bench.sh` →
+`src-tauri/examples/reflex_bench.rs` (release). The example extracts the pack to
+a temp dir, spawns `llama-server` on a free loopback port (same flags as
+`engine.rs`), and runs 30 fixed utterances through the real Tier 0
+`intent::match_intent` + Tier 1 `reflex::attempt`/`decide` with a stub tool
+executor (nothing real is executed; a mock thinker counts escalations). It never
+touches the user's config, Keychain or llama-servers. Raw output in
+`scripts/stress/out/reflex/` (`reflex-<model>.tsv`, `reflex-<model>.log`).
+
+Method: latency is wall time per utterance (T0 rule match, or one T1
+`attempt` incl. its single E2 retry). `p_min` is the min probability over the
+tool-name + enum/arg tokens (E3). `cache_n` is llama-server's reported cached
+prompt tokens. Escalation precision/recall use the expected label per utterance
+(positive = escalate). Cold start = spawn → first `/health` 200. RSS = the
+spawned `llama-server` process only.
+
+| Model | T0 p50 | T1 warm p50 | T1 warm p95 | Esc prec/recall | Cold start | Warm-up | RSS | Budget (p50 < 1 s, RSS < 2 GB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen3-0.6B Q8_0 | 0.02 ms | 636 ms | 7817 ms | 0.846 / 1.000 | 1.27 s | 3582 ms | 1488 MB | p50 PASS, p95 FAIL, RSS PASS |
+| LFM3-1.7B Q4_K_M | 0.03 ms | 668 ms | 735 ms | 0.846 / 1.000 | 1.27 s | 6202 ms | 1513 MB | **PASS** (p50, p95, RSS) |
+| Qwen3-1.7B Q4_K_M | 0.02 ms | 2034 ms | 11133 ms | 0.846 / 1.000 | 1.52 s | 8984 ms | 2002 MB | p50 FAIL, RSS FAIL |
+
+Result: **LFM3-1.7B is the only model that meets the §5 < 1 s p50 budget on
+x86-avx with a clean tail** (p50 668 ms, p95 735 ms, RSS 1513 MB < 2 GB).
+
+- Qwen3-0.6B passes p50 (636 ms) and RSS (1488 MB) but its p95 is 7817 ms: on
+  knowledge/vision utterances it answers in prose, `attempt` retries once (E2),
+  and each call generates up to 128 tokens — two slow generations back to back.
+- Qwen3-1.7B fails both p50 (2034 ms) and RSS (2002 MB, over the 2 GB budget) on
+  this CPU; the extra quality is not worth the latency/RAM here.
+- Escalation precision is 0.846 for all three (recall 1.000): the two false
+  positives are `note that the meeting is at noon` and `bring up Mail`, both
+  escalated by E3 (low `p_min`); no true escalation is missed.
+- T0 rules decide in ~0.02 ms (well under the < 5 ms budget) and cover 9/30
+  utterances; engine cold start is 1.3–1.5 s (well under the < 15 s budget).
+
+Model-selection gate (§7): on `x86-avx`, Xenon should **pre-select LFM3-1.7B**
+(default) — it is the only candidate that passes the < 1 s p50 gate here.
+Qwen3-0.6B is the fallback when the LFM3 licence is not accepted (p50 passes;
+accept the p95 tail). Qwen3-1.7B is not offered on `x86-avx` (fails p50 and the
+RAM budget).

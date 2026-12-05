@@ -100,14 +100,22 @@ Pure `fn match_intent(text: &str, cfg) -> Option<ToolCall>`; fuzzy matching like
 
 ## 5. Performance budgets (acceptance)
 
-| Metric | Mac Pro (x86-avx) | Apple Silicon M1+ |
-|---|---|---|
-| T0 decision | < 5 ms | < 5 ms |
-| T1 warm call (end of STT → tool call parsed) p50 | < 1.0 s | < 0.5 s |
-| Engine cold start to ready (incl. warm-up) | < 15 s, off the UI thread | < 5 s |
-| Reflex RAM (engine + model) | < 2 GB | < 2 GB |
-| Idle Xenon RAM with reflex disabled | unchanged vs v0.3.5 | unchanged |
-| DMG size | ≤ 70 MB | ≤ 70 MB |
+Measured on the Mac Pro (x86-avx, engine b12977) 2026-12-05 — see
+[docs/stress-report.md](../stress-report.md) "Reflex tier". PASS/FAIL is per the
+best model (LFM3-1.7B) unless noted.
+
+| Metric | Mac Pro (x86-avx) | Measured (Mac Pro) | Apple Silicon M1+ |
+|---|---|---|---|
+| T0 decision | < 5 ms | **PASS** — 0.02 ms p50 | < 5 ms |
+| T1 warm call (end of STT → tool call parsed) p50 | < 1.0 s | **PASS** — LFM3-1.7B 668 ms (Qwen3-0.6B 636 ms; Qwen3-1.7B 2034 ms FAIL) | < 0.5 s |
+| Engine cold start to ready (incl. warm-up) | < 15 s, off the UI thread | **PASS** — 1.3–1.5 s to `/health` (warm-up call 3.6–9.0 s) | < 5 s |
+| Reflex RAM (engine + model) | < 2 GB | **PASS** — LFM3-1.7B 1513 MB, Qwen3-0.6B 1488 MB (Qwen3-1.7B 2002 MB FAIL) | < 2 GB |
+| Idle Xenon RAM with reflex disabled | unchanged vs v0.3.5 | unchanged (engine is opt-in, not loaded) | unchanged |
+| DMG size | ≤ 70 MB | unchanged — engine + model are an opt-in download | ≤ 70 MB |
+
+Note: the T1 p50 budget is met, but Qwen3-0.6B's p95 is 7817 ms (prose-retry
+blowup on knowledge/vision turns) while LFM3-1.7B's p95 is 735 ms — the reason
+§7 pre-selects LFM3-1.7B on `x86-avx`.
 
 ## 6. Testing
 - Unit: `match_intent` table; `decide()` with synthetic responses for E1–E8; CPU-profile detection (mock sysctl); manifest SHA verification; request serialisation (tool_choice/logprobs/optional temperature).
