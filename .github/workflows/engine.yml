@@ -1,0 +1,83 @@
+name: Engine pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_tag:
+        description: llama.cpp build tag (e.g. b12977)
+        required: true
+        default: b12977
+  push:
+    tags:
+      - 'engine-*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-15
+          - arch: x86_64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve llama tag
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.llama_tag }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME#engine-}"; fi
+          case "$TAG" in b[0-9]*) ;; *) echo "bad llama tag: $TAG" >&2; exit 1;; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cache smoke GGUF
+        uses: actions/cache@v4
+        with:
+          path: scripts/stress/out/engine-cache
+          key: engine-gguf-qwen3-0.6b-q4km-v1
+
+      - name: Build engine pack
+        run: |
+          scripts/build-engine.sh "${{ matrix.arch }}" "${{ steps.ver.outputs.tag }}" scripts/stress/out/engine
+
+      - name: Smoke test
+        run: |
+          scripts/smoke-engine.sh "scripts/stress/out/engine/xenon-engine-${{ steps.ver.outputs.tag }}-${{ matrix.arch }}.tar.gz"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xenon-engine-${{ steps.ver.outputs.tag }}-${{ matrix.arch }}
+          path: |
+            scripts/stress/out/engine/xenon-engine-${{ steps.ver.outputs.tag }}-${{ matrix.arch }}.tar.gz
+            scripts/stress/out/engine/xenon-engine-${{ steps.ver.outputs.tag }}-${{ matrix.arch }}.tar.gz.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/engine-')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          FILES=$(find dist -type f \( -name '*.tar.gz' -o -name '*.sha256' \))
+          gh release create "$TAG" $FILES \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Engine $TAG" \
+            --notes "Xenon engine packs (llama.cpp): arm64 Metal, x86_64 GGML_CPU_ALL_VARIANTS. Install to ~/Library/Application Support/xenon/engines/."
