@@ -77,6 +77,44 @@ Each release attaches:
   bundle metadata survives).
 - `SHA256SUMS` — SHA-256 of both artifacts.
 
+## Engine packs
+
+The reflex tier runs a managed `llama-server` sidecar (spec §4.2, ADR-0009).
+Its engine packs are built by `.github/workflows/engine.yml` and published as
+assets on a GitHub release named `engine-<llama-build>` — separate from the app
+release, so the engine can be upgraded without shipping a new DMG.
+
+Cut an engine release:
+
+1. Pick a llama.cpp build tag `>= b11960` (LFM3 support), e.g. `b12977`.
+2. Either push a tag `engine-<tag>` (builds + smoke-tests + publishes), or run
+   the **Engine pack** workflow via *workflow_dispatch* with the `llama_tag`
+   input to build and smoke-test without publishing:
+
+   ```bash
+   gh workflow run engine.yml -f llama_tag=b12977
+   ```
+
+3. The matrix builds `arm64` on `macos-15` (Metal embedded) and `x86_64` on
+   `macos-15-intel` (`GGML_CPU_ALL_VARIANTS`, Metal off, runtime dispatch so
+   Ivy Bridge gets the `ivybridge` AVX+F16C variant and newer CPUs AVX2). Each
+   job runs `scripts/build-engine.sh` then `scripts/smoke-engine.sh` (starts
+   the packed server on a free loopback port with a pinned Qwen3-0.6B GGUF and
+   asserts a tool call).
+4. On a tag push, both `xenon-engine-<tag>-<arch>.tar.gz` files and their
+   `.sha256` are attached to the `engine-<tag>` release.
+
+Local rebuild + smoke (macOS):
+
+```bash
+scripts/build-engine.sh x86_64 b12977 scripts/stress/out/engine
+scripts/smoke-engine.sh scripts/stress/out/engine/xenon-engine-b12977-x86_64.tar.gz
+```
+
+The engine is downloaded on first enable, SHA-256 verified against the
+`.sha256` asset, quarantine-stripped, and installed to
+`~/Library/Application Support/xenon/engines/<build>/` (spec §4.2).
+
 ## In-app updates
 
 The app checks `GET /releases/latest` 10 s after launch (if the last check was >
