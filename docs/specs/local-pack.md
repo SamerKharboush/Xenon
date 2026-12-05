@@ -27,12 +27,12 @@ via the developer script `scripts/fetch-models.sh`. That gap is the main fix.
 
 ## 3. Pack manifest v2 (`src-tauri/assets/pack-manifest.json`)
 
-Extends `reflex-models.json` (keep reading it for compatibility, or fold it in).
+- Single source of truth: `src-tauri/assets/pack-manifest.json` (schema 2).
 
 ```jsonc
 {
   "schema": 2, "serial": 1, "issued": "2026-12-05",
-  "engine": { … as reflex-models.json … },
+  "engine": { … as pack-manifest.json … },
   "components": [
     { "id": "stt-whisper-base-en", "kind": "stt", "file": "ggml-base.en.bin", "url": "…", "sha256": "…", "size": 0, "licence": "MIT", "licence_url": "…" },
     { "id": "wake-whisper-tiny-en", "kind": "wake", … },

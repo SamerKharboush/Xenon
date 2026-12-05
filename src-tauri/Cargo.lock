@@ -7329,6 +7329,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "block2",
+ "bzip2 0.4.4",
  "chrono",
  "core-graphics 0.24.0",
  "cpal",

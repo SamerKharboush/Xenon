@@ -76,16 +76,23 @@ pub enum SaveOutcome {
     CommittedUnsynced(String),
 }
 
-/// Default whisper STT model path: on Apple Silicon the large turbo model is
-/// fast enough (Metal); on Intel the GPU backend is broken for large models,
-/// so use base.en (CPU) instead. First candidate that exists, else a placeholder.
-fn default_whisper_model_path() -> String {
+/// Candidate whisper STT paths, in preference order. The first that exists is
+/// the default; the full list is used to detect "still at default" (pack §3).
+pub(crate) fn default_whisper_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if cfg!(target_arch = "aarch64") {
         candidates.push(home_dir().join("models/whisper/ggml-large-v3-turbo.bin"));
     }
     candidates.push(app_support_models().join("ggml-base.en.bin"));
     candidates.push(home_dir().join("models/whisper/ggml-large-v3-turbo.bin"));
+    candidates
+}
+
+/// Default whisper STT model path: on Apple Silicon the large turbo model is
+/// fast enough (Metal); on Intel the GPU backend is broken for large models,
+/// so use base.en (CPU) instead. First candidate that exists, else a placeholder.
+fn default_whisper_model_path() -> String {
+    let candidates = default_whisper_candidates();
     for c in &candidates {
         if c.exists() {
             return c.to_string_lossy().to_string();
@@ -99,18 +106,26 @@ fn default_whisper_model_path() -> String {
         .to_string()
 }
 
-/// Default Silero VAD model path (whisper.cpp ggml format).
-fn default_vad_model_path() -> String {
-    for c in [
+/// Candidate Silero VAD paths, in preference order.
+pub(crate) fn default_vad_candidates() -> Vec<std::path::PathBuf> {
+    vec![
         home_dir().join("models/whisper/ggml-silero-v6.2.0.bin"),
         app_support_models().join("ggml-silero-v6.2.0.bin"),
-    ] {
+    ]
+}
+
+/// Default Silero VAD model path (whisper.cpp ggml format).
+fn default_vad_model_path() -> String {
+    let candidates = default_vad_candidates();
+    for c in &candidates {
         if c.exists() {
             return c.to_string_lossy().to_string();
         }
     }
-    home_dir()
-        .join("models/whisper/ggml-silero-v6.2.0.bin")
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| home_dir().join("models/whisper/ggml-silero-v6.2.0.bin"))
         .to_string_lossy()
         .to_string()
 }
@@ -130,17 +145,27 @@ pub(crate) fn models_dir() -> PathBuf {
     app_support_models()
 }
 
+/// Candidate neural-voice directories, in preference order (Kokoro multi first).
+pub(crate) fn default_tts_candidates() -> Vec<std::path::PathBuf> {
+    ["kokoro-multi-lang-v1_0", "kokoro-en-v0_19"]
+        .iter()
+        .map(|n| app_support_models().join(n))
+        .collect()
+}
+
 /// Default neural voice directory, populated by scripts/fetch-models.sh.
 /// Prefer the multi-language Kokoro (ships lexicons); v0.19 is the fallback.
 pub(crate) fn default_tts_model_dir() -> String {
-    for name in ["kokoro-multi-lang-v1_0", "kokoro-en-v0_19"] {
-        let dir = app_support_models().join(name);
+    let candidates = default_tts_candidates();
+    for dir in &candidates {
         if dir.join("model.onnx").exists() {
             return dir.to_string_lossy().to_string();
         }
     }
-    app_support_models()
-        .join("kokoro-multi-lang-v1_0")
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| app_support_models().join("kokoro-multi-lang-v1_0"))
         .to_string_lossy()
         .to_string()
 }
@@ -616,14 +641,18 @@ fn default_listen_mode_serde() -> String {
 fn default_wake_sensitivity() -> f32 {
     0.5
 }
-fn default_wake_model_path() -> String {
-    // Same resolution as the app: tiny.en (smallest), then base.en, then the
-    // main STT model.
-    let candidates = [
+/// Candidate wake-word model paths, in preference order.
+pub(crate) fn default_wake_candidates() -> Vec<std::path::PathBuf> {
+    vec![
         app_support_models().join("ggml-tiny.en.bin"),
         app_support_models().join("ggml-base.en.bin"),
         home_dir().join("models/whisper/ggml-large-v3-turbo.bin"),
-    ];
+    ]
+}
+fn default_wake_model_path() -> String {
+    // Same resolution as the app: tiny.en (smallest), then base.en, then the
+    // main STT model.
+    let candidates = default_wake_candidates();
     for c in &candidates {
         if c.exists() {
             return c.to_string_lossy().to_string();
