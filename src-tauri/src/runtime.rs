@@ -102,6 +102,7 @@ fn build_agent_inner(
         allow_scripts: cfg.allow_scripts,
         browser_eval: cfg.browser_eval_enabled,
         web,
+        mail: cfg.mail_tools_enabled,
     };
     let mut all_tools = tools::create_default_tools(ctx);
     all_tools.extend(extra_tools);

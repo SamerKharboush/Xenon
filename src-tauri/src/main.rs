@@ -11,6 +11,7 @@ mod grounding;
 mod headless;
 mod hub;
 mod intent;
+mod mail;
 mod mcp;
 mod mcp_import;
 mod mcp_mock;
@@ -294,6 +295,8 @@ fn main() -> anyhow::Result<()> {
             mcpui::mcp_import_servers,
             mcpui::mcp_remove_server,
             mcpui::mcp_set_secret,
+            mcpui::mcp_catalog,
+            mcpui::mcp_catalog_add,
             mcpui::set_search_key,
             mcpui::tools_config,
             engine::reflex_status,
