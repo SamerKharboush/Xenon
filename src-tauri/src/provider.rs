@@ -127,6 +127,12 @@ pub struct ChatResponse {
     /// Consumed by the reflex tier (issue #4+).
     #[allow(dead_code)]
     pub logprobs: Vec<TokenLogprob>,
+    /// Complete tool calls (non-streaming responses).
+    #[allow(dead_code)]
+    pub tool_calls: Vec<crate::events::ToolCall>,
+    /// Server-reported timings (llama-server `timings` object), when present.
+    /// The engine manager reads `predicted_per_second` from here after warm-up.
+    pub timings: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +217,8 @@ pub trait Provider: Send + Sync {
         Ok(ChatResponse {
             content: self.chat(req).await?,
             logprobs: Vec::new(),
+            tool_calls: Vec::new(),
+            timings: None,
         })
     }
 }
@@ -718,12 +726,30 @@ impl Provider for OpenAICompatProvider {
 
         let json: Value = serde_json::from_str(&text)?;
         let choice = &json["choices"][0];
+        let tool_calls = choice["message"]["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|c| crate::events::ToolCall {
+                        name: c["function"]["name"].as_str().unwrap_or("").to_string(),
+                        args: c["function"]["arguments"]
+                            .as_str()
+                            .and_then(|a| serde_json::from_str(a).ok())
+                            .unwrap_or(Value::Null),
+                        call_id: c["id"].as_str().unwrap_or("").to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(ChatResponse {
             content: choice["message"]["content"]
                 .as_str()
                 .unwrap_or("")
                 .to_string(),
             logprobs: parse_logprobs(choice),
+            tool_calls,
+            timings: json.get("timings").cloned(),
         })
     }
 }
@@ -795,7 +821,7 @@ impl OpenAICompatProvider {
         if content.is_empty() && logprobs.is_empty() {
             return Err(anyhow!("SSE response had no content deltas"));
         }
-        Ok(ChatResponse { content, logprobs })
+        Ok(ChatResponse { content, logprobs, tool_calls: Vec::new(), timings: None })
     }
 }
 

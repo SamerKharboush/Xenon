@@ -488,6 +488,17 @@ pub struct XenonConfig {
     /// Reflex tier T0: match simple commands with rules and skip the LLM.
     #[serde(default = "default_true")]
     pub reflex_rules_enabled: bool,
+    // --- reflex engine (spec §4.2) ---
+    /// Master switch for the managed local reflex engine. Off by default:
+    /// engine + model are an opt-in download.
+    #[serde(default)]
+    pub reflex_enabled: bool,
+    /// Reflex model id from the manifest ("" = per-CPU default).
+    #[serde(default)]
+    pub reflex_model: String,
+    /// Model ids whose licence the user has accepted.
+    #[serde(default)]
+    pub reflex_licence_accepted: Vec<String>,
     // --- voice ---
     /// Wake phrase. Empty means the built-in default: "hey {pet_name}", which
     /// live-updates when the pet is renamed. A non-empty value is treated as
@@ -651,6 +662,9 @@ impl Default for XenonConfig {
             tavily_key_set: false,
             serper_key_set: false,
             unpersisted_secrets: std::collections::HashSet::new(),
+            reflex_enabled: false,
+            reflex_model: String::new(),
+            reflex_licence_accepted: Vec::new(),
         }
     }
 }

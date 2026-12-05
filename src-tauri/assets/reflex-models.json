@@ -1,0 +1,56 @@
+{
+  "//": "Reflex engine + model manifest (spec §4.2). Engine sha256 values come from the engine-<tag> GitHub release .sha256 assets.",
+  "engine": {
+    "tag": "b12977",
+    "min_tag": "b11960",
+    "assets": {
+      "arm64": {
+        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977/xenon-engine-b12977-arm64.tar.gz",
+        "sha256": "1b413e0f5e05c919392cc197940e6837e6108b429e1e5b375b2eef1f5bdb0f89"
+      },
+      "x86_64": {
+        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977/xenon-engine-b12977-x86_64.tar.gz",
+        "sha256": "2db9a0cf9b700f148906142ec43b3bb927421e89daa129ec47dcb772c4daa5c0"
+      }
+    }
+  },
+  "gate_required_profiles": ["x86-avx"],
+  "models": [
+    {
+      "id": "lfm3-1.7b",
+      "name": "LFM3-1.7B",
+      "file": "LFM3-1.7B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf",
+      "sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
+      "size": 1099627808,
+      "licence": "LFM Open License v1.0",
+      "licence_url": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/main/README.md",
+      "requires_accept": true,
+      "default": true
+    },
+    {
+      "id": "qwen3-0.6b",
+      "name": "Qwen3-0.6B",
+      "file": "Qwen3-0.6B-Q8_0.gguf",
+      "url": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
+      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+      "size": 639446688,
+      "licence": "Apache-2.0",
+      "licence_url": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/LICENSE",
+      "requires_accept": false,
+      "default": false
+    },
+    {
+      "id": "qwen3-1.7b",
+      "name": "Qwen3-1.7B",
+      "file": "Qwen3-1.7B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+      "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+      "size": 1107409472,
+      "licence": "Apache-2.0",
+      "licence_url": "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/blob/main/LICENSE",
+      "requires_accept": false,
+      "default": false
+    }
+  ]
+}

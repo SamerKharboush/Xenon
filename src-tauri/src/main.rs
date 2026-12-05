@@ -4,6 +4,7 @@ mod audio_dsp;
 mod browser;
 mod config;
 mod cursor;
+mod engine;
 mod events;
 mod grounding;
 mod headless;
@@ -82,6 +83,24 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(0);
     }
 
+    // `xenon --engine-info` prints the reflex CPU profile / install state and
+    // exits. Must run BEFORE the Tauri builder so no window/tray flashes.
+    if std::env::args().any(|a| a == "--engine-info") {
+        let mgr = engine::EngineManager::new(None, None);
+        // status() is a sync std-Mutex read; safe on this (main) thread.
+        let status = mgr.status();
+        println!("CPU profile: {}", engine::detect().name());
+        println!(
+            "Engine pack: {}",
+            engine::installed_engine()
+                .map(|t| format!("{t} (installed)"))
+                .unwrap_or_else(|| "not installed".into())
+        );
+        println!("Model: {}", engine::selected_model(Some(&cfg)).name);
+        println!("Reflex status: {status}");
+        std::process::exit(0);
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
@@ -102,6 +121,9 @@ fn main() -> anyhow::Result<()> {
             let dismissed = !cfg.onboarding_dismissed_for_version.is_empty()
                 && cfg.onboarding_dismissed_for_version == env!("CARGO_PKG_VERSION");
             let config: ui::ArcRwLockConfig = Arc::new(RwLock::new(cfg));
+            // setup() runs synchronously on the main thread (not a runtime
+            // worker), so blocking_read is safe here.
+            let reflex_enabled = config.blocking_read().reflex_enabled;
 
             let mut runtime = Runtime::new(config.clone());
             runtime.attach_app(app.handle().clone());
@@ -172,6 +194,23 @@ fn main() -> anyhow::Result<()> {
             app.manage(ui::AppState::new(audio_tx));
             app.manage(config.clone());
 
+            // Reflex engine manager (spec §4.2). Auto-start at launch only
+            // when enabled AND installed; always off the UI thread.
+            let engine_mgr = engine::EngineManager::new(
+                Some(app.handle().clone()),
+                Some(config.clone()),
+            );
+            let autostart = reflex_enabled && engine::installed_engine().is_some();
+            app.manage(engine_mgr.clone());
+            if autostart {
+                let mgr = engine_mgr.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = mgr.start().await {
+                        log::warn!("reflex engine auto-start failed: {e}");
+                    }
+                });
+            }
+
             // In-app update check (GitHub Releases). Managed state + a single
             // setup call that starts the 24 h scheduler.
             let updater_state = std::sync::Arc::new(updater::UpdaterState::default());
@@ -237,10 +276,24 @@ fn main() -> anyhow::Result<()> {
             mcpui::mcp_set_secret,
             mcpui::set_search_key,
             mcpui::tools_config,
+            engine::reflex_status,
+            engine::reflex_install,
+            engine::reflex_remove,
+            engine::reflex_start,
+            engine::reflex_stop,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app_handle, _event| {});
+        .run(|app_handle, event| {
+            // App quit: stop the reflex engine and kill the sidecar PID.
+            // RunEvent::Exit runs on the main thread (not a runtime
+            // worker), so block_on is safe here.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(mgr) = app_handle.try_state::<std::sync::Arc<engine::EngineManager>>() {
+                    tauri::async_runtime::block_on(mgr.shutdown());
+                }
+            }
+        });
 
     Ok(())
 }
