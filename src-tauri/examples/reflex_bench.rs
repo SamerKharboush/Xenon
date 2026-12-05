@@ -64,6 +64,7 @@ mod config {
         pub reflex_enabled: bool,
         pub reflex_model: String,
         pub reflex_confidence: f32,
+        pub reflex_quality: f32,
         pub reflex_licence_accepted: Vec<String>,
     }
     impl Default for XenonConfig {
@@ -72,6 +73,7 @@ mod config {
                 reflex_enabled: true,
                 reflex_model: String::new(),
                 reflex_confidence: 0.5,
+                reflex_quality: 0.5,
                 reflex_licence_accepted: Vec::new(),
             }
         }
