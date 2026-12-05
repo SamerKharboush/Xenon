@@ -746,6 +746,7 @@ mod mock_tests {
                             call_id: "call_1".to_string(),
                         }],
                         finish_reason: Some("tool_calls".to_string()),
+                        logprobs: vec![],
                     }]
                 } else {
                     // Second turn: final answer.
@@ -753,6 +754,7 @@ mod mock_tests {
                         content: "MCP echo done".to_string(),
                         tool_calls: vec![],
                         finish_reason: Some("stop".to_string()),
+                        logprobs: vec![],
                     }]
                 };
                 Ok(Box::pin(futures::stream::iter(

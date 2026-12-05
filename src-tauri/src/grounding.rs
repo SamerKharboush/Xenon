@@ -17,12 +17,14 @@ pub struct GroundingPoint {
     pub y: f64,
 }
 
-/// Ask *provider* (using *model*) to locate *target* in *shot*.
+/// Ask *provider* (using *model*) to locate *target* in *shot*. *temperature*
+/// is the already-resolved value (`None` = omit, e.g. on Anthropic).
 pub async fn ground(
     provider: &dyn Provider,
     model: &str,
     shot: &Screenshot,
     target: &str,
+    temperature: Option<f32>,
 ) -> Result<GroundingPoint> {
     let prompt = format!(
         "You are a UI grounding assistant. Look at this screenshot of a computer \
@@ -41,8 +43,12 @@ pub async fn ground(
         messages: vec![ChatMessage::user_with_image(prompt, shot.data_uri())],
         tools: None,
         stream: false,
-        temperature: Some(0.0),
+        temperature,
         max_tokens: Some(200),
+        tool_choice: None,
+        response_format: None,
+        logprobs: None,
+        top_logprobs: None,
     };
 
     let response = provider.chat(req).await?;
@@ -156,7 +162,9 @@ mod tests {
         let provider = MockProvider {
             response: r#"{"target":"Button","x":100,"y":200}"#.to_string(),
         };
-        let p = ground(&provider, "vl-model", &shot(), "the blue button").await.unwrap();
+        let p = ground(&provider, "vl-model", &shot(), "the blue button", Some(0.0))
+            .await
+            .unwrap();
         assert_eq!(p.target, "Button");
         assert_eq!(p.x, 100.0);
         assert_eq!(p.y, 200.0);
@@ -168,7 +176,9 @@ mod tests {
             response: r#"{"target":"Button","x":256,"y":160}"#.to_string(),
         };
         let s = shot();
-        let p = ground(&provider, "vl-model", &s, "button").await.unwrap();
+        let p = ground(&provider, "vl-model", &s, "button", Some(0.0))
+            .await
+            .unwrap();
         // Image center -> logical center (720, 450).
         assert_eq!(s.map_point(p.x, p.y), (720, 450));
     }

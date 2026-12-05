@@ -237,6 +237,10 @@
                 <label for="role_vision">Vision / grounding model</label>
                 <select id="role_vision"></select>
             </div>
+            <div class="field">
+                <label for="role_thinker">Thinker (escalations)</label>
+                <select id="role_thinker"></select>
+            </div>
             <div class="checkbox-field">
                 <input type="checkbox" id="browser_eval_enabled">
                 <label for="browser_eval_enabled">Allow browser_eval (arbitrary JavaScript in the browser)</label>
@@ -1131,17 +1135,18 @@
         // Role dropdowns list every profile name plus a "Default" entry.
         function renderRoleSelects() {
             const roles = config.roles || {};
-            for (const [id, value] of [
-                ['role_chat', roles.chat || ''],
-                ['role_agent', roles.agent || ''],
-                ['role_vision', roles.vision || ''],
+            for (const [id, value, defLabel] of [
+                ['role_chat', roles.chat || '', 'Default (primary profile)'],
+                ['role_agent', roles.agent || '', 'Default (primary profile)'],
+                ['role_vision', roles.vision || '', 'Default (primary profile)'],
+                ['role_thinker', roles.thinker || '', 'Same as Agent'],
             ]) {
                 const sel = document.getElementById(id);
                 const current = value;
                 sel.innerHTML = '';
                 const def = document.createElement('option');
                 def.value = '';
-                def.textContent = 'Default (primary profile)';
+                def.textContent = defLabel;
                 sel.appendChild(def);
                 for (const p of config.providers) {
                     const opt = document.createElement('option');
@@ -1158,6 +1163,7 @@
                 chat: document.getElementById('role_chat').value,
                 agent: document.getElementById('role_agent').value,
                 vision: document.getElementById('role_vision').value,
+                thinker: document.getElementById('role_thinker').value,
             };
         }
 

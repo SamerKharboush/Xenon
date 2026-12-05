@@ -320,15 +320,12 @@ impl Agent {
         self.abort.load(Ordering::SeqCst)
     }
 
-    fn model(&self, role: Role) -> String {
-        self.config.role_profile(role).model
-    }
-
     /// One planning call: a short numbered plan, spoken once before the first
     /// action. Failure is not fatal — the agent just starts acting.
     async fn make_plan(&self, task: &str) -> Option<String> {
+        let profile = self.config.role_profile(Role::Chat);
         let req = ChatRequest {
-            model: self.model(Role::Chat),
+            model: profile.model.clone(),
             messages: vec![
                 ChatMessage::text(ChatRole::System, self.config.system_prompt.clone()),
                 ChatMessage::text(
@@ -341,8 +338,12 @@ impl Agent {
             ],
             tools: None,
             stream: false,
-            temperature: Some(0.2),
+            temperature: profile.resolve_temperature(0.2),
             max_tokens: Some(160),
+            tool_choice: None,
+            response_format: None,
+            logprobs: None,
+            top_logprobs: None,
         };
         match self.chat_provider.chat(req).await {
             Ok(plan) if !plan.trim().is_empty() => Some(speakable_text(&plan)),
@@ -363,13 +364,18 @@ impl Agent {
         emit: &Sender<AgentAction>,
     ) -> Result<(String, Vec<ToolCall>)> {
         let schemas = tools_to_schemas(&self.tools);
+        let profile = self.config.role_profile(Role::Agent);
         let req = ChatRequest {
-            model: self.model(Role::Agent),
+            model: profile.model.clone(),
             messages: messages.to_vec(),
             tools: if native { Some(schemas) } else { None },
             stream: true,
-            temperature: Some(0.8),
+            temperature: profile.resolve_temperature(0.8),
             max_tokens: None,
+            tool_choice: None,
+            response_format: None,
+            logprobs: None,
+            top_logprobs: None,
         };
 
         let mut stream = self.provider.chat_stream(req).await?;
@@ -938,6 +944,7 @@ mod tests {
                     content: "done".to_string(),
                     tool_calls: vec![],
                     finish_reason: Some("stop".to_string()),
+                    logprobs: vec![],
                 }]
             });
             Ok(Box::pin(futures::stream::iter(
@@ -997,17 +1004,20 @@ mod tests {
                         call_id: "call_1".to_string(),
                     }],
                     finish_reason: Some("tool_calls".to_string()),
+                    logprobs: vec![],
                 }],
                 vec![
                     ChatChunk {
                         content: "Tool executed successfully".to_string(),
                         tool_calls: vec![],
                         finish_reason: None,
+                        logprobs: vec![],
                     },
                     ChatChunk {
                         content: ".".to_string(),
                         tool_calls: vec![],
                         finish_reason: Some("stop".to_string()),
+                        logprobs: vec![],
                     },
                 ],
             ],
@@ -1050,11 +1060,13 @@ mod tests {
                     content: "Direct answer".to_string(),
                     tool_calls: vec![],
                     finish_reason: None,
+                    logprobs: vec![],
                 },
                 ChatChunk {
                     content: ".".to_string(),
                     tool_calls: vec![],
                     finish_reason: Some("stop".to_string()),
+                    logprobs: vec![],
                 },
             ]],
             call_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1089,6 +1101,7 @@ mod tests {
                     call_id: "call_1".to_string(),
                 }],
                 finish_reason: Some("tool_calls".to_string()),
+                logprobs: vec![],
             }]],
             call_count: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -1156,11 +1169,13 @@ mod tests {
                         call_id: "call_1".to_string(),
                     }],
                     finish_reason: Some("tool_calls".to_string()),
+                    logprobs: vec![],
                 }],
                 vec![ChatChunk {
                     content: "I see the error.".to_string(),
                     tool_calls: vec![],
                     finish_reason: Some("stop".to_string()),
+                    logprobs: vec![],
                 }],
             ],
             call_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1209,12 +1224,14 @@ mod tests {
                     content: "```json\n{\"tool\": \"test_tool\", \"args\": {}}\n```".to_string(),
                     tool_calls: vec![],
                     finish_reason: Some("stop".to_string()),
+                    logprobs: vec![],
                 }],
                 vec![ChatChunk {
                     content: "```json\n{\"tool\": \"done\", \"args\": {\"summary\": \"all set\"}}\n```"
                         .to_string(),
                     tool_calls: vec![],
                     finish_reason: Some("stop".to_string()),
+                    logprobs: vec![],
                 }],
             ],
             call_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1284,6 +1301,7 @@ mod tests {
                     content: "text protocol works".to_string(),
                     tool_calls: vec![],
                     finish_reason: Some("stop".to_string()),
+                    logprobs: vec![],
                 })])))
             }
 
@@ -1341,7 +1359,7 @@ mod tests {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     }
                     Some((
-                        Ok(ChatChunk { content, tool_calls: vec![], finish_reason: finish }),
+                        Ok(ChatChunk { content, tool_calls: vec![], finish_reason: finish, logprobs: vec![] }),
                         i + 1,
                     ))
                 })))
@@ -1409,6 +1427,7 @@ mod tests {
                 content: "ok".to_string(),
                 tool_calls: vec![],
                 finish_reason: Some("stop".to_string()),
+                logprobs: vec![],
             }]],
             call_count: std::sync::atomic::AtomicUsize::new(0),
         });

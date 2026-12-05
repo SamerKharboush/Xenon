@@ -147,6 +147,7 @@ mod tests {
             app: None,
             provider: None,
             vision_model: "vl".to_string(),
+            vision_temperature: None,
             vision: false,
             notes: Arc::new(Mutex::new(Vec::new())),
             allow_scripts: false,

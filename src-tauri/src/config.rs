@@ -182,6 +182,11 @@ pub struct ProviderProfile {
     /// Defaults to `false`: capability is proven only by a Hub Test.
     #[serde(default)]
     pub supports_vision: bool,
+    /// Per-profile temperature override. `None` = use the caller's default,
+    /// except on `api.anthropic.com` where temperature is omitted (Claude 4.7+
+    /// rejects `< 1`). An explicit value `>= 1` is always sent.
+    #[serde(default)]
+    pub temperature: Option<f32>,
 }
 
 impl ProviderProfile {
@@ -201,6 +206,7 @@ impl ProviderProfile {
             vision_model: vision_model.into(),
             supports_tools: true,
             supports_vision: false,
+            temperature: None,
         }
     }
 
@@ -222,6 +228,57 @@ impl ProviderProfile {
             &self.vision_model
         }
     }
+
+    /// Resolve the temperature to send for *requested* (the caller's default).
+    /// Returns `None` to omit temperature from the request entirely.
+    ///
+    /// Rule: an explicit per-profile override wins (but a sub-1 override on
+    /// `api.anthropic.com` is still omitted, since Claude 4.7+ rejects it);
+    /// otherwise `api.anthropic.com` omits temperature and every other host
+    /// keeps the caller's default.
+    pub fn resolve_temperature(&self, requested: f32) -> Option<f32> {
+        self.apply_to(Some(requested))
+    }
+
+    /// Apply this profile's temperature rule to a request temperature
+    /// (`None` = the request carries none). This is the single rule helper:
+    /// the transport reuses it per hop so a fallback profile (e.g.
+    /// `api.anthropic.com` reached after a 9router primary) gets the same
+    /// treatment as a primary.
+    pub fn apply_to(&self, req_temp: Option<f32>) -> Option<f32> {
+        apply_temperature_rule(&self.base_url, self.temperature, req_temp)
+    }
+}
+
+/// Transport-level temperature rule, shared by [`ProviderProfile::apply_to`]
+/// and the provider (which only knows its own `base_url` + override).
+///
+/// * explicit override wins, but a sub-1 override on `api.anthropic.com` is
+///   dropped (Claude 4.7+ rejects `< 1`);
+/// * otherwise `api.anthropic.com` drops any request temperature `< 1`;
+/// * every other host passes the request temperature through unchanged.
+pub fn apply_temperature_rule(
+    base_url: &str,
+    override_temp: Option<f32>,
+    req_temp: Option<f32>,
+) -> Option<f32> {
+    let anthropic = is_anthropic_base_url(base_url);
+    match override_temp {
+        Some(t) if anthropic && t < 1.0 => None,
+        Some(t) => Some(t),
+        None if anthropic => req_temp.filter(|t| *t >= 1.0),
+        None => req_temp,
+    }
+}
+
+/// True when *base_url*'s host is `api.anthropic.com` (the Anthropic compat
+/// layer, which rejects `temperature < 1` on Claude 4.7+).
+fn is_anthropic_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .map(|h| h.eq_ignore_ascii_case("api.anthropic.com"))
+        .unwrap_or(false)
 }
 
 /// One MCP (Model Context Protocol) server the user enabled. Secrets (env
@@ -296,14 +353,19 @@ pub struct AgentRoles {
     /// Grounding / vision model used to locate elements on a screenshot.
     #[serde(default)]
     pub vision: String,
+    /// Escalation "thinker" model (reflex tier T2). Empty = fall back to the
+    /// `agent` role.
+    #[serde(default)]
+    pub thinker: String,
 }
 
-/// The three agent roles a profile can be assigned to.
+/// The agent roles a profile can be assigned to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Chat,
     Agent,
     Vision,
+    Thinker,
 }
 
 impl Role {
@@ -312,6 +374,16 @@ impl Role {
             Role::Chat => &roles.chat,
             Role::Agent => &roles.agent,
             Role::Vision => &roles.vision,
+            Role::Thinker => &roles.thinker,
+        }
+    }
+
+    /// Role to fall back to when this one is unassigned. Only `thinker` has a
+    /// non-primary fallback (`agent`); the rest fall back to the primary.
+    fn fallback(self) -> Option<Role> {
+        match self {
+            Role::Thinker => Some(Role::Agent),
+            _ => None,
         }
     }
 }
@@ -829,8 +901,16 @@ impl XenonConfig {
     }
 
     /// Profile assigned to *role*, or the primary profile when unassigned.
+    /// An unassigned `thinker` falls back to the `agent` role first.
     pub fn role_profile(&self, role: Role) -> ProviderProfile {
         let name = role.field(&self.roles);
+        let name = if name.trim().is_empty() {
+            role.fallback()
+                .map(|r| r.field(&self.roles))
+                .unwrap_or(name)
+        } else {
+            name
+        };
         self.profiles_named(name)
             .or_else(|| Some(self.primary()))
             .unwrap_or_else(|| ProviderProfile::from_flat(&self.provider))
@@ -1343,5 +1423,78 @@ mod tests {
         assert_eq!(cfg.effective_wake_phrase(), "hey Nova");
         cfg.wake_phrase = "yo computer".into();
         assert_eq!(cfg.effective_wake_phrase(), "yo computer");
+    }
+
+    // ---- temperature resolution (issue #2, §4.3) --------------------------
+
+    fn profile_with(base_url: &str, temperature: Option<f32>) -> ProviderProfile {
+        ProviderProfile {
+            temperature,
+            ..ProviderProfile::new("p", base_url, None, "m", "m")
+        }
+    }
+
+    /// Anthropic compat (Claude 4.7+) rejects temperature < 1: omit it unless
+    /// the profile explicitly sets one >= 1.
+    #[test]
+    fn test_anthropic_profile_omits_temperature() {
+        let p = profile_with("https://api.anthropic.com/v1", None);
+        assert_eq!(p.resolve_temperature(0.2), None);
+        assert_eq!(p.resolve_temperature(0.0), None);
+        // Explicit sub-1 is still omitted.
+        let p = profile_with("https://api.anthropic.com/v1", Some(0.5));
+        assert_eq!(p.resolve_temperature(0.2), None);
+        // Explicit >= 1 is sent.
+        let p = profile_with("https://api.anthropic.com/v1", Some(1.0));
+        assert_eq!(p.resolve_temperature(0.2), Some(1.0));
+    }
+
+    /// Every other host keeps the caller's default (or the explicit override).
+    #[test]
+    fn test_non_anthropic_temperature_unchanged() {
+        let p = profile_with("http://localhost:8080/v1", None);
+        assert_eq!(p.resolve_temperature(0.2), Some(0.2));
+        assert_eq!(p.resolve_temperature(0.0), Some(0.0));
+        let p = profile_with("http://localhost:8080/v1", Some(0.9));
+        assert_eq!(p.resolve_temperature(0.2), Some(0.9));
+    }
+
+    /// An unassigned `thinker` role falls back to the `agent` role; an
+    /// assigned one wins; both empty falls back to the primary profile.
+    #[test]
+    fn test_thinker_role_falls_back_to_agent() {
+        let cfg = XenonConfig {
+            providers: vec![
+                ProviderProfile::new("agent-p", "http://a/v1", None, "m", "m"),
+                ProviderProfile::new("thinker-p", "http://t/v1", None, "m", "m"),
+            ],
+            roles: AgentRoles {
+                agent: "agent-p".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(cfg.role_profile(Role::Thinker).name, "agent-p");
+        assert_eq!(cfg.role_profile(Role::Agent).name, "agent-p");
+
+        let cfg = XenonConfig {
+            roles: AgentRoles {
+                agent: "agent-p".into(),
+                thinker: "thinker-p".into(),
+                ..Default::default()
+            },
+            ..cfg
+        };
+        assert_eq!(cfg.role_profile(Role::Thinker).name, "thinker-p");
+
+        // Both empty -> primary (first in fallback order).
+        let cfg = XenonConfig {
+            providers: vec![
+                ProviderProfile::new("agent-p", "http://a/v1", None, "m", "m"),
+                ProviderProfile::new("thinker-p", "http://t/v1", None, "m", "m"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(cfg.role_profile(Role::Thinker).name, "agent-p");
     }
 }

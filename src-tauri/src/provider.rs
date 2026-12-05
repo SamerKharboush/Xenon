@@ -95,6 +95,38 @@ pub struct ChatRequest {
     pub stream: bool,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// OpenAI `tool_choice`: `"auto"` / `"required"` / `"none"` or a
+    /// `{type:function,function:{name}}` object. Omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    /// OpenAI `response_format` (e.g. `{"type":"json_schema", …}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
+    /// Request per-token log probabilities of the chosen tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<bool>,
+    /// Number of top alternatives to return per token (with `logprobs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<u8>,
+}
+
+/// One token's log probability plus the top alternatives, as returned in
+/// `choices[].logprobs.content[]` (OpenAI / llama-server shape).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    pub token: String,
+    pub logprob: f32,
+    /// `(token, logprob)` pairs for the top alternatives.
+    pub top: Vec<(String, f32)>,
+}
+
+/// A non-streaming completion: the text plus any per-token logprobs.
+#[derive(Debug, Clone, Default)]
+pub struct ChatResponse {
+    pub content: String,
+    /// Consumed by the reflex tier (issue #4+).
+    #[allow(dead_code)]
+    pub logprobs: Vec<TokenLogprob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +139,35 @@ pub struct ToolSchema {
 /// Wrap tool schemas in the OpenAI wire shape: `{"type":"function","function":{…}}`.
 /// Strict servers (e.g. llama.cpp) reject bare `{name,description,parameters}`
 /// objects with "Missing tool type".
+/// Parse `choices[].logprobs.content[]` (OpenAI / llama-server shape) into
+/// `TokenLogprob`s. Missing / malformed → empty vec.
+fn parse_logprobs(choice: &Value) -> Vec<TokenLogprob> {
+    let Some(items) = choice["logprobs"]["content"].as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|it| {
+            let token = it["token"].as_str().unwrap_or("").to_string();
+            let logprob = it["logprob"].as_f64().unwrap_or(0.0) as f32;
+            let top = it["top_logprobs"]
+                .as_array()
+                .map(|tops| {
+                    tops.iter()
+                        .map(|t| {
+                            (
+                                t["token"].as_str().unwrap_or("").to_string(),
+                                t["logprob"].as_f64().unwrap_or(0.0) as f32,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            TokenLogprob { token, logprob, top }
+        })
+        .collect()
+}
+
 fn tool_entries(tools: &[ToolSchema]) -> Vec<Value> {
     tools
         .iter()
@@ -131,6 +192,10 @@ pub struct ChatChunk {
     /// and only emits fully-received calls here, on the final chunk.
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: Option<String>,
+    /// Per-token logprobs carried on this delta; empty when the server sends
+    /// none. Consumed by the reflex tier (issue #4+).
+    #[allow(dead_code)]
+    pub logprobs: Vec<TokenLogprob>,
 }
 
 #[async_trait]
@@ -140,6 +205,14 @@ pub trait Provider: Send + Sync {
     async fn chat_stream(&self, req: ChatRequest) -> Result<ChatStream>;
     /// Non-streaming completion (used for grounding / vision calls).
     async fn chat(&self, req: ChatRequest) -> Result<String>;
+    /// Non-streaming completion with per-token logprobs. Default drops them;
+    /// providers that surface logprobs override this.
+    async fn chat_response(&self, req: ChatRequest) -> Result<ChatResponse> {
+        Ok(ChatResponse {
+            content: self.chat(req).await?,
+            logprobs: Vec::new(),
+        })
+    }
 }
 
 /// A 5xx from the provider: the next fallback profile may succeed.
@@ -248,6 +321,10 @@ pub struct OpenAICompatProvider {
     base_url: String,
     api_key: Option<String>,
     timeouts: ProviderTimeouts,
+    /// The profile's explicit temperature override (if any). The transport
+    /// applies the Anthropic rule per hop, so a fallback profile reached by
+    /// `FallbackProvider` is handled the same as a primary.
+    temperature_override: Option<f32>,
 }
 
 impl OpenAICompatProvider {
@@ -275,7 +352,14 @@ impl OpenAICompatProvider {
             base_url: normalize_base_url(&base_url),
             api_key,
             timeouts,
+            temperature_override: None,
         }
+    }
+
+    /// Set the per-profile temperature override (from `ProviderProfile`).
+    pub fn with_temperature_override(mut self, temperature: Option<f32>) -> Self {
+        self.temperature_override = temperature;
+        self
     }
 
     /// Stream requests must not carry the total cap; only the small
@@ -429,6 +513,7 @@ impl OpenAICompatProvider {
                                             .as_str()
                                             .unwrap_or("")
                                             .to_string();
+                                        let logprobs = parse_logprobs(choice);
                                         if let Some(calls) =
                                             choice["delta"]["tool_calls"].as_array()
                                         {
@@ -460,15 +545,16 @@ impl OpenAICompatProvider {
                                             .map(String::from);
                                         if finish_reason.is_some() {
                                             acc.finish_pending = true;
-                                            if content.is_empty() {
+                                            if content.is_empty() && logprobs.is_empty() {
                                                 break;
                                             }
                                         }
-                                        if !content.is_empty() {
+                                        if !content.is_empty() || !logprobs.is_empty() {
                                             out = Some(ChatChunk {
                                                 content,
                                                 tool_calls: vec![],
                                                 finish_reason,
+                                                logprobs,
                                             });
                                             break;
                                         }
@@ -516,11 +602,16 @@ impl OpenAICompatProvider {
                     // Emit fully-received tool calls once, at the end.
                     if !acc.calls.is_empty() && !acc.calls_emitted {
                         acc.calls_emitted = true;
+                        let (content, logprobs) = match out {
+                            Some(c) => (c.content, c.logprobs),
+                            None => (String::new(), Vec::new()),
+                        };
                         return Some((
                             Ok(ChatChunk {
-                                content: out.map(|c| c.content).unwrap_or_default(),
+                                content,
                                 tool_calls: complete_calls(&acc),
                                 finish_reason: None,
+                                logprobs,
                             }),
                             (bytes, acc),
                         ));
@@ -553,18 +644,7 @@ impl Stream for GatedStream {
 #[async_trait]
 impl Provider for OpenAICompatProvider {
     async fn chat_stream(&self, req: ChatRequest) -> Result<ChatStream> {
-        let mut body = serde_json::json!({
-            "model": req.model,
-            "messages": req.messages,
-            "stream": true,
-            "temperature": req.temperature.unwrap_or(0.7),
-        });
-        if let Some(tools) = &req.tools {
-            body["tools"] = serde_json::json!(tool_entries(tools));
-        }
-        if let Some(max_tokens) = req.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
-        }
+        let body = self.build_body(&req, true);
 
         let guard = provider_lock(&self.base_url).lock_owned().await;
 
@@ -607,15 +687,11 @@ impl Provider for OpenAICompatProvider {
     }
 
     async fn chat(&self, req: ChatRequest) -> Result<String> {
-        let mut body = serde_json::json!({
-            "model": req.model,
-            "messages": req.messages,
-            "stream": false,
-            "temperature": req.temperature.unwrap_or(0.7),
-        });
-        if let Some(max_tokens) = req.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
-        }
+        Ok(self.chat_response(req).await?.content)
+    }
+
+    async fn chat_response(&self, req: ChatRequest) -> Result<ChatResponse> {
+        let body = self.build_body(&req, false);
 
         let _guard = provider_lock(&self.base_url).lock_owned().await;
         let response = self
@@ -641,23 +717,65 @@ impl Provider for OpenAICompatProvider {
         }
 
         let json: Value = serde_json::from_str(&text)?;
-        Ok(json["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_string())
+        let choice = &json["choices"][0];
+        Ok(ChatResponse {
+            content: choice["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            logprobs: parse_logprobs(choice),
+        })
     }
 }
 
 impl OpenAICompatProvider {
+    /// Build the OpenAI wire body. `temperature` is omitted entirely when
+    /// `None` (per-profile rule, e.g. Anthropic); the new optional fields are
+    /// only added when set, so existing requests serialise unchanged.
+    fn build_body(&self, req: &ChatRequest, stream: bool) -> Value {
+        let mut body = serde_json::json!({
+            "model": req.model,
+            "messages": req.messages,
+            "stream": stream,
+        });
+        if let Some(t) = crate::config::apply_temperature_rule(
+            &self.base_url,
+            self.temperature_override,
+            req.temperature,
+        ) {
+            body["temperature"] = serde_json::json!(t);
+        }
+        if let Some(tools) = &req.tools {
+            body["tools"] = serde_json::json!(tool_entries(tools));
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(tool_choice) = &req.tool_choice {
+            body["tool_choice"] = serde_json::json!(tool_choice);
+        }
+        if let Some(response_format) = &req.response_format {
+            body["response_format"] = serde_json::json!(response_format);
+        }
+        if let Some(logprobs) = req.logprobs {
+            body["logprobs"] = serde_json::json!(logprobs);
+        }
+        if let Some(top_logprobs) = req.top_logprobs {
+            body["top_logprobs"] = serde_json::json!(top_logprobs);
+        }
+        body
+    }
+
     /// Parse an SSE body as a non-streaming response (aggregate all deltas).
-    async fn parse_sse_nonstream(&self, response: reqwest::Response) -> Result<String> {
+    async fn parse_sse_nonstream(&self, response: reqwest::Response) -> Result<ChatResponse> {
         let bytes = response.bytes().await?;
         let text = String::from_utf8_lossy(&bytes);
         self.parse_sse_nonstream_from_text(&text).await
     }
 
-    async fn parse_sse_nonstream_from_text(&self, text: &str) -> Result<String> {
+    async fn parse_sse_nonstream_from_text(&self, text: &str) -> Result<ChatResponse> {
         let mut content = String::new();
+        let mut logprobs = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if let Some(data) = line.strip_prefix("data:") {
@@ -666,16 +784,18 @@ impl OpenAICompatProvider {
                     break;
                 }
                 if let Ok(json) = serde_json::from_str::<Value>(data) {
-                    if let Some(delta) = json["choices"][0]["delta"]["content"].as_str() {
+                    let choice = &json["choices"][0];
+                    if let Some(delta) = choice["delta"]["content"].as_str() {
                         content.push_str(delta);
                     }
+                    logprobs.extend(parse_logprobs(choice));
                 }
             }
         }
-        if content.is_empty() {
+        if content.is_empty() && logprobs.is_empty() {
             return Err(anyhow!("SSE response had no content deltas"));
         }
-        Ok(content)
+        Ok(ChatResponse { content, logprobs })
     }
 }
 
@@ -781,6 +901,15 @@ impl Provider for FallbackProvider {
         })
         .await
     }
+
+    async fn chat_response(&self, req: ChatRequest) -> Result<ChatResponse> {
+        self.retry_all(|i| {
+            let p = self.providers[i].clone();
+            let req = req.clone();
+            async move { p.chat_response(req).await }
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -801,6 +930,10 @@ mod tests {
             stream: true,
             temperature: Some(0.7),
             max_tokens: Some(100),
+            tool_choice: None,
+            response_format: None,
+            logprobs: None,
+            top_logprobs: None,
         };
 
         assert_eq!(provider.base_url, "http://localhost:11434/v1");
@@ -935,6 +1068,7 @@ mod tests {
                 content: "ok".to_string(),
                 tool_calls: vec![],
                 finish_reason: Some("stop".to_string()),
+                logprobs: vec![],
             })])))
         }
 
@@ -952,6 +1086,10 @@ mod tests {
             stream: false,
             temperature: None,
             max_tokens: None,
+            tool_choice: None,
+            response_format: None,
+            logprobs: None,
+            top_logprobs: None,
         }
     }
 
@@ -1440,5 +1578,220 @@ mod tests {
             "total timeout should fire fast"
         );
         assert!(!err.to_string().is_empty());
+    }
+
+    // ---- request serialisation (issue #2, §4.3) ---------------------------
+
+    /// With the new fields unset, ChatRequest serialises to the historical
+    /// shape: no `tool_choice` / `response_format` / `logprobs` /
+    /// `top_logprobs` keys appear.
+    #[test]
+    fn test_chat_request_serialization_unchanged_when_unset() {
+        let json = serde_json::to_string(&req()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"model":"m","messages":[],"tools":null,"stream":false,"temperature":null,"max_tokens":null}"#
+        );
+        for absent in ["tool_choice", "response_format", "logprobs", "top_logprobs"] {
+            assert!(!json.contains(absent), "{absent} leaked into request: {json}");
+        }
+    }
+
+    /// When set, the new fields serialise under their OpenAI names.
+    #[test]
+    fn test_chat_request_new_fields_serialize() {
+        let mut r = req();
+        r.tool_choice = Some(serde_json::json!("required"));
+        r.response_format = Some(serde_json::json!({"type": "json_schema"}));
+        r.logprobs = Some(true);
+        r.top_logprobs = Some(3);
+        let v: Value = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(v["tool_choice"], "required");
+        assert_eq!(v["response_format"]["type"], "json_schema");
+        assert_eq!(v["logprobs"], true);
+        assert_eq!(v["top_logprobs"], 3);
+    }
+
+    /// Serve one HTTP response (JSON or SSE) and return its base URL.
+    async fn serve_once(body: &'static str, ctype: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    const LOGPROBS_JSON: &str = r#"{"choices":[{"message":{"content":"hi"},"logprobs":{"content":[{"token":"hi","logprob":-0.1,"top_logprobs":[{"token":"hi","logprob":-0.1},{"token":"bye","logprob":-2.3}]}]}}]}"#;
+
+    /// Non-stream JSON: logprobs surface on ChatResponse.
+    #[tokio::test]
+    async fn test_chat_response_parses_logprobs() {
+        let base = serve_once(LOGPROBS_JSON, "application/json").await;
+        let provider = OpenAICompatProvider::new(base, None);
+        let mut r = req();
+        r.logprobs = Some(true);
+        let resp = provider.chat_response(r).await.unwrap();
+        assert_eq!(resp.content, "hi");
+        assert_eq!(resp.logprobs.len(), 1);
+        assert_eq!(resp.logprobs[0].token, "hi");
+        assert_eq!(resp.logprobs[0].top.len(), 2);
+        assert_eq!(resp.logprobs[0].top[1].0, "bye");
+    }
+
+    /// SSE returned for a non-stream request: logprobs aggregate too.
+    #[tokio::test]
+    async fn test_chat_response_sse_nonstream_parses_logprobs() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"logprobs\":{\"content\":[{\"token\":\"a\",\"logprob\":-0.5,\"top_logprobs\":[]}]}}]}\n\ndata: [DONE]\n\n";
+        let base = serve_once(body, "text/event-stream").await;
+        let provider = OpenAICompatProvider::new(base, None);
+        let mut r = req();
+        r.logprobs = Some(true);
+        let resp = provider.chat_response(r).await.unwrap();
+        assert_eq!(resp.content, "a");
+        assert_eq!(resp.logprobs.len(), 1);
+        assert_eq!(resp.logprobs[0].token, "a");
+    }
+
+    /// Streaming deltas: each chunk carries its logprobs.
+    #[tokio::test]
+    async fn test_chat_stream_surfaces_logprobs() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            for (tok, lp) in [("a", -0.5f64), ("b", -0.25)] {
+                let data = format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "choices": [{
+                            "delta": {"content": tok},
+                            "logprobs": {"content": [{"token": tok, "logprob": lp, "top_logprobs": []}]}
+                        }]
+                    })
+                );
+                let _ = sock.write_all(data.as_bytes()).await;
+            }
+            let _ = sock.write_all(b"data: [DONE]\n\n").await;
+        });
+        let provider = OpenAICompatProvider::new(format!("http://{addr}"), None);
+        let mut r = req();
+        r.stream = true;
+        r.logprobs = Some(true);
+        r.top_logprobs = Some(3);
+        let mut stream = provider.chat_stream(r).await.unwrap();
+        let mut text = String::new();
+        let mut tokens: Vec<String> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            text.push_str(&chunk.content);
+            tokens.extend(chunk.logprobs.iter().map(|t| t.token.clone()));
+        }
+        assert_eq!(text, "ab");
+        assert_eq!(tokens, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    // ---- transport-level temperature rule (issue #2 fix) ------------------
+
+    fn req_with_temp(t: f32) -> ChatRequest {
+        let mut r = req();
+        r.temperature = Some(t);
+        r
+    }
+
+    /// The body a hop to `api.anthropic.com` sends drops any temperature < 1
+    /// (Claude 4.7+ rejects it), so a fallback chain that reaches Anthropic
+    /// after a 9router primary does not 400.
+    #[test]
+    fn test_transport_anthropic_drops_low_temperature() {
+        let p = OpenAICompatProvider::new("https://api.anthropic.com/v1".into(), None);
+        let body = p.build_body(&req_with_temp(0.2), false);
+        assert!(body.get("temperature").is_none(), "anthropic got temperature: {body}");
+        // >= 1 is kept.
+        let body = p.build_body(&req_with_temp(1.0), false);
+        assert_eq!(body["temperature"], 1.0);
+    }
+
+    /// An explicit per-profile override wins at the transport, subject to the
+    /// Anthropic >= 1 rule.
+    #[test]
+    fn test_transport_anthropic_explicit_override() {
+        let p = OpenAICompatProvider::new("https://api.anthropic.com/v1".into(), None)
+            .with_temperature_override(Some(1.0));
+        assert_eq!(p.build_body(&req_with_temp(0.2), false)["temperature"], 1.0);
+        let p = OpenAICompatProvider::new("https://api.anthropic.com/v1".into(), None)
+            .with_temperature_override(Some(0.5));
+        assert!(p.build_body(&req_with_temp(0.2), false).get("temperature").is_none());
+    }
+
+    /// Non-Anthropic hops pass the request temperature through unchanged.
+    #[test]
+    fn test_transport_non_anthropic_passes_through() {
+        let p = OpenAICompatProvider::new("http://localhost:8080/v1".into(), None);
+        let t = p.build_body(&req_with_temp(0.2), false)["temperature"]
+            .as_f64()
+            .unwrap();
+        assert!((t - 0.2).abs() < 1e-6, "temperature {t}");
+        let t = p.build_body(&req_with_temp(0.0), false)["temperature"]
+            .as_f64()
+            .unwrap();
+        assert!((t - 0.0).abs() < 1e-6, "temperature {t}");
+    }
+
+    /// FallbackProvider reaches the second hop and sends the body that hop's
+    /// `build_body` produces (here a localhost capture server). A dead first
+    /// port fails fast (connect error), so the second profile is used.
+    #[tokio::test]
+    async fn test_fallback_second_hop_sends_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap2 = captured.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *cap2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let dead = OpenAICompatProvider::new("http://127.0.0.1:1".into(), None);
+        let live = OpenAICompatProvider::new(format!("http://{addr}"), None);
+        let fallback = FallbackProvider::new(
+            vec![Arc::new(dead), Arc::new(live)],
+            vec!["dead".into(), "live".into()],
+            None,
+        );
+
+        let out = fallback.chat(req_with_temp(0.2)).await.expect("fallback answer");
+        assert_eq!(out, "OK");
+        let sent = captured.lock().unwrap().clone();
+        let body = &sent[sent.find('{').expect("json body")..];
+        let v: Value = serde_json::from_str(body).expect("request body json");
+        let t = v["temperature"].as_f64().expect("temperature sent");
+        assert!((t - 0.2).abs() < 1e-6, "second hop temperature {t}");
     }
 }

@@ -22,6 +22,8 @@ pub struct ToolContext {
     pub app: Option<tauri::AppHandle>,
     pub provider: Option<Arc<dyn Provider>>,
     pub vision_model: String,
+    /// Resolved temperature for grounding (`None` = omit, e.g. Anthropic).
+    pub vision_temperature: Option<f32>,
     /// True when the agent-role model accepts image parts.
     pub vision: bool,
     pub notes: Notes,
@@ -97,7 +99,14 @@ async fn ground_point(ctx: &ToolContext, target: &str) -> Result<(Screenshot, f6
         .as_ref()
         .ok_or_else(|| anyhow!("no provider configured for grounding"))?;
     let shot = screenshot::capture()?;
-    let point = ground(provider.as_ref(), &ctx.vision_model, &shot, target).await?;
+    let point = ground(
+        provider.as_ref(),
+        &ctx.vision_model,
+        &shot,
+        target,
+        ctx.vision_temperature,
+    )
+    .await?;
     Ok((shot, point.x, point.y))
 }
 
@@ -1085,6 +1094,7 @@ mod tests {
             app: None,
             provider: None,
             vision_model: "vl".to_string(),
+            vision_temperature: None,
             vision: false,
             notes: Arc::new(Mutex::new(Vec::new())),
             allow_scripts: false,

@@ -53,8 +53,10 @@ fn build_agent_inner(
         let providers: Vec<Arc<dyn Provider>> = profiles
             .iter()
             .map(|p| {
-                Arc::new(OpenAICompatProvider::new(p.base_url.clone(), p.api_key.clone()))
-                    as Arc<dyn Provider>
+                Arc::new(
+                    OpenAICompatProvider::new(p.base_url.clone(), p.api_key.clone())
+                        .with_temperature_override(p.temperature),
+                ) as Arc<dyn Provider>
             })
             .collect();
         Arc::new(FallbackProvider::new(
@@ -66,12 +68,16 @@ fn build_agent_inner(
 
     let agent_provider = chain(crate::config::Role::Agent);
     let chat_provider = chain(crate::config::Role::Chat);
+    // Escalation "thinker" chain (reflex tier T2). Resolved here so the
+    // thinker role's fallback to `agent` is applied; the reflex tier consumes
+    // it once implemented.
+    let _thinker_provider = chain(crate::config::Role::Thinker);
     // Grounding (click / type / drag targets) uses the vision role.
     let vision = cfg.role_profile(crate::config::Role::Vision);
-    let vision_provider: Arc<dyn Provider> = Arc::new(OpenAICompatProvider::new(
-        vision.base_url.clone(),
-        vision.api_key.clone(),
-    ));
+    let vision_provider: Arc<dyn Provider> = Arc::new(
+        OpenAICompatProvider::new(vision.base_url.clone(), vision.api_key.clone())
+            .with_temperature_override(vision.temperature),
+    );
 
     let notes: tools::Notes = Arc::new(Mutex::new(Vec::new()));
     let web = if cfg.web_tools_enabled {
@@ -89,6 +95,7 @@ fn build_agent_inner(
         app,
         provider: Some(vision_provider),
         vision_model: vision.effective_vision_model().to_string(),
+        vision_temperature: vision.resolve_temperature(0.0),
         vision: cfg.role_profile(crate::config::Role::Agent).supports_vision,
         notes: notes.clone(),
         allow_scripts: cfg.allow_scripts,

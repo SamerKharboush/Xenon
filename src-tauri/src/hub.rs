@@ -1196,6 +1196,7 @@ mod tests {
             supports_tools: true,
             // New profiles don't assume vision: only a hub test can prove it.
             supports_vision: false,
+            temperature: None,
         };
         let test = test_profile(&profile).await;
         eprintln!("test_profile => {test:?}");
