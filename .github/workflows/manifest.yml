@@ -1,0 +1,57 @@
+name: Pack manifest
+
+# Publish the SIGNED remote pack manifest (docs/adr/0010,
+# docs/specs/local-pack.md §4): signs
+# src-tauri/assets/pack-manifest.json with the repo secret XENON_MANIFEST_KEY
+# and uploads pack-manifest.json + pack-manifest.json.sig to the release tag
+# `pack-manifest` (created if missing, assets clobbered).
+#
+# Manual trigger only. Bump `serial` in the manifest before running (no
+# rollback: apps refuse serials <= bundled / <= highest accepted).
+# See RELEASING.md "Pack manifest". Pass inputs via env, not ${{ }}.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Sign pack manifest
+        env:
+          XENON_MANIFEST_KEY: ${{ secrets.XENON_MANIFEST_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${XENON_MANIFEST_KEY}" ]; then
+            echo "XENON_MANIFEST_KEY secret is not set; see RELEASING.md 'Pack manifest'" >&2
+            exit 1
+          fi
+          scripts/sign-manifest.sh src-tauri/assets/pack-manifest.json src-tauri/assets/pack-manifest.json.sig
+
+      - name: Upload to pack-manifest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_TAG: pack-manifest
+        run: |
+          set -euo pipefail
+          gh release view "$MANIFEST_TAG" >/dev/null 2>&1 \
+            || gh release create "$MANIFEST_TAG" --title "Pack manifest" \
+                 --notes "Signed pack-manifest.json + detached Ed25519 .sig (docs/adr/0010)." --latest=false
+          gh release upload "$MANIFEST_TAG" \
+            src-tauri/assets/pack-manifest.json \
+            src-tauri/assets/pack-manifest.json.sig \
+            --clobber

@@ -17,6 +17,7 @@ mod mcp_import;
 mod mcp_mock;
 mod mcpui;
 mod pack;
+mod pack_remote;
 mod permissions;
 mod presets;
 mod provider;
@@ -222,6 +223,17 @@ fn main() -> anyhow::Result<()> {
             let autostart = reflex_enabled && engine::installed_engine().is_some();
             app.manage(engine_mgr.clone());
             app.manage(pack::PackManager::new());
+            // Signed remote pack manifest (ADR-0010): at most once per 24 h,
+            // 10 s timeout, fully off the UI thread, never blocks startup,
+            // never auto-downloads. Fail-closed when no key is configured.
+            tauri::async_runtime::spawn(async {
+                let outcome = pack_remote::check_remote(false).await;
+                match outcome {
+                    pack_remote::CheckOutcome::Rejected(_)
+                    | pack_remote::CheckOutcome::FetchFailed(_) => log::info!("{}", outcome.message()),
+                    _ => log::info!("pack manifest: {}", outcome.message()),
+                }
+            });
             app.try_state::<Runtime>()
                 .expect("runtime must be managed")
                 .attach_engine(engine_mgr.clone());
@@ -313,6 +325,7 @@ fn main() -> anyhow::Result<()> {
             pack::pack_install,
             pack::pack_cancel,
             pack::pack_remove,
+            pack_remote::pack_check_updates,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

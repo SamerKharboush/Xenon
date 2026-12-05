@@ -69,6 +69,10 @@ base64 = "0.22"
 # Config directory
 dirs = "5.0"
 
+# Ed25519 verification of the signed remote pack manifest (ADR-0010).
+# BSD-3-Clause, no GPL; pure-Rust verification path.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+
 # F_FULLFSYNC + fcntl for durable writes (MIT/Apache-2.0; already in the tree).
 libc = "0.2"
 
@@ -106,6 +110,11 @@ block2 = "0.6"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+# Keypair generation for scripts/gen-manifest-key.sh (examples only, never
+# shipped in the app bundle).
+rand = "0.9"
 
 [[bin]]
 name = "xenon"

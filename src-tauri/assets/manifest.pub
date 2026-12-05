@@ -1,0 +1,15 @@
+# PLACEHOLDER — no manifest key configured.
+#
+# Remote pack-manifest verification FAILS CLOSED while this file is in
+# place: no remote manifest is accepted, always logs "no manifest key
+# configured", and the bundled pack-manifest.json stays in use.
+#
+# The maintainer enables signed remote manifests (docs/adr/0010, spec
+# docs/specs/local-pack.md §4) by running once:
+#
+#   scripts/gen-manifest-key.sh --write-pub
+#
+# which replaces this file with the base64 Ed25519 public key and prints the
+# matching private key ONCE to stdout. Store the private key as the repo
+# secret XENON_MANIFEST_KEY. NEVER commit the private key.
+NO_MANIFEST_KEY_CONFIGURED

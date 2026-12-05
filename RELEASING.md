@@ -136,3 +136,50 @@ If the running app is not in a writable `/Applications` (e.g. it was run from
 another folder or is AppTranslocated), the updater opens the DMG and asks the
 user to drag Xenon to Applications instead. The last-check timestamp and skipped
 version persist in the config file.
+## Pack manifest
+
+The app can pick up newer engines/models WITHOUT an app release: it fetches
+`https://github.com/<repo>/releases/download/pack-manifest/pack-manifest.json`
+(+ `.sig`) — a detached **Ed25519** signature over the exact file bytes — at
+most once per 24 h, 10 s timeout, never on the startup path, never
+auto-downloads (docs/adr/0010, `docs/specs/local-pack.md` §4). A remote
+manifest is used only if the signature verifies against the public key baked
+into the app (`src-tauri/assets/manifest.pub`), `schema` is known, `serial` is
+greater than both the bundled serial and the highest previously accepted
+serial (state kept in a small file under the app config dir, not
+`config.json`), every URL is `https` on the allow-list (`huggingface.co`,
+`github.com`, `objects.githubusercontent.com`,
+`release-assets.githubusercontent.com`), and every component has a real
+non-placeholder sha256. The accepted manifest + signature are cached on disk
+and re-verified on load. Otherwise the bundled manifest is used and the
+reason is logged.
+
+Until the key below is generated, `assets/manifest.pub` is a placeholder and
+remote verification **fails closed** ("no manifest key configured").
+
+One-time setup (keygen once):
+
+```bash
+scripts/gen-manifest-key.sh --write-pub
+```
+
+This writes the public half into `src-tauri/assets/manifest.pub`, commits
+nothing, and prints the matching **private** key ONCE to stdout. Store it as
+the repo secret **XENON_MANIFEST_KEY** (Settings → Secrets and variables →
+Actions). **Never commit the private key.** (Signing lives in
+`src-tauri/examples/sign_manifest.rs`; no openssl/python needed.)
+
+Per release of a newer pack manifest:
+
+1. Edit `src-tauri/assets/pack-manifest.json`: **bump `serial`** (monotonic;
+   apps refuse rollback to `serial` ≤ bundled / ≤ highest accepted), set real
+   sha256 + size + allow-listed https URLs for every component/engine asset.
+2. Commit, then run the **Pack manifest** workflow
+   (`.github/workflows/manifest.yml`, `workflow_dispatch`) — or locally:
+   `XENON_MANIFEST_KEY=… scripts/sign-manifest.sh src-tauri/assets/pack-manifest.json`.
+3. The workflow uploads `pack-manifest.json` + `pack-manifest.json.sig` to
+   the `pack-manifest` release tag (`--clobber`, tag created if missing).
+
+Rotating the key: re-run `scripts/gen-manifest-key.sh --write-pub`, update
+XENON_MANIFEST_KEY, ship an app release (the pubkey is compiled in); apps on
+old builds will reject manifests signed by the new key until updated.

@@ -27,6 +27,9 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const API_URL: &str =
     "https://api.github.com/repos/SamerKharboush/Xenon/releases/latest";
+
+/// Repo slug for release URLs (also used by `pack_remote`, ADR-0010).
+pub const REPO_SLUG: &str = "SamerKharboush/Xenon";
 /// Test override for the release API (harness 6 uses a local mock server).
 fn api_url() -> String {
     std::env::var("XENON_UPDATE_API").unwrap_or_else(|_| API_URL.to_string())

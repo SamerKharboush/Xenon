@@ -1033,6 +1033,8 @@ pub struct PackComponentInfo {
     pub licence_url: String,
     pub requires_accept: bool,
     pub installed: bool,
+    /// Effective manifest differs from what is installed (ADR-0010 offer).
+    pub update_available: bool,
     pub file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
@@ -1049,12 +1051,50 @@ pub struct PackManifestInfo {
     pub engine_licence: String,
     pub components: Vec<PackComponentInfo>,
     pub tiers: std::collections::BTreeMap<String, Tier>,
+    /// Per-tier `update_available` (mirrors `tiers`).
+    pub tier_updates: std::collections::BTreeMap<String, bool>,
+    /// True when any tier/component has an update available.
+    pub update_available: bool,
     pub recommended_tier: String,
     pub recommendation: Recommendation,
     pub device: DeviceInfo,
 }
 
-fn component_info(comp: &Component, roots: &PackRoots) -> PackComponentInfo {
+/// True when the component is installed per the bundled entry but the
+/// effective (newer) manifest names different content (sha/size) that is not
+/// currently in place — i.e. an upgrade is on offer (ADR-0010). A component
+/// that is not installed at all is not an update.
+fn component_update_available(comp: &Component, roots: &PackRoots, bundled: &PackManifest) -> bool {
+    if is_installed(comp, roots) {
+        return false;
+    }
+    match find_component(bundled, &comp.id) {
+        Some(old) if old.sha256 != comp.sha256 || old.size != comp.size => is_installed(old, roots),
+        _ => false,
+    }
+}
+
+/// Installed engine tag (dir under `engines/` containing `bin/llama-server`).
+fn installed_engine_tag(engines: &Path) -> Option<String> {
+    let mut tags: Vec<String> = std::fs::read_dir(engines)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|t| engine::find_bin(&engines.join(t)).is_some())
+        .collect();
+    tags.sort();
+    tags.pop()
+}
+
+/// Engine update offered when an installed tag differs from the effective one.
+fn engine_update_available(man: &PackManifest, roots: &PackRoots) -> bool {
+    match installed_engine_tag(&roots.engines) {
+        Some(tag) => tag != man.engine.tag,
+        None => false,
+    }
+}
+
+fn component_info(comp: &Component, roots: &PackRoots, bundled: &PackManifest) -> PackComponentInfo {
     PackComponentInfo {
         id: comp.id.clone(),
         kind: match comp.kind {
@@ -1071,6 +1111,7 @@ fn component_info(comp: &Component, roots: &PackRoots) -> PackComponentInfo {
         licence_url: comp.licence_url.clone(),
         requires_accept: comp.requires_accept,
         installed: is_installed(comp, roots),
+        update_available: component_update_available(comp, roots, bundled),
         file: comp.file.clone(),
         dir: comp.dir.clone(),
         model_id: comp.model_id.clone(),
@@ -1087,7 +1128,8 @@ pub async fn pack_device() -> DeviceInfo {
 
 #[tauri::command]
 pub async fn pack_manifest() -> PackManifestInfo {
-    let man = bundled_manifest();
+    let man = crate::pack_remote::effective_manifest();
+    let bundled = bundled_manifest();
     let roots = PackRoots::production();
     let device = pack_device().await;
     let rec = recommend(&device, &man);
@@ -1095,15 +1137,17 @@ pub async fn pack_manifest() -> PackManifestInfo {
     let engine_installed = engine::find_bin(&roots.engines.join(&engine_tag)).is_some();
     // Hashing (cache miss) is blocking — keep it off the UI/async thread.
     let man2 = man.clone();
+    let bundled2 = bundled.clone();
     let roots2 = roots.clone();
     let mut components: Vec<PackComponentInfo> = tokio::task::spawn_blocking(move || {
         man2.components
             .iter()
-            .map(|c| component_info(c, &roots2))
+            .map(|c| component_info(c, &roots2, &bundled2))
             .collect()
     })
     .await
     .unwrap_or_default();
+    let engine_update = engine_update_available(&man, &roots);
     components.push(PackComponentInfo {
         id: ENGINE_ID.to_string(),
         kind: ENGINE_ID.to_string(),
@@ -1113,10 +1157,28 @@ pub async fn pack_manifest() -> PackManifestInfo {
         licence_url: "https://github.com/ggml-org/llama.cpp/blob/master/LICENSE".to_string(),
         requires_accept: false,
         installed: engine_installed,
+        update_available: engine_update,
         file: String::new(),
         dir: None,
         model_id: None,
     });
+    // Per-tier upgrade flag: any component (or the engine) in the tier has
+    // an update available. `tier_updates` mirrors `tiers`.
+    let tier_updates: std::collections::BTreeMap<String, bool> = man
+        .tiers
+        .iter()
+        .map(|(name, tier)| {
+            let upd = tier.components.iter().any(|id| {
+                if id == ENGINE_ID {
+                    engine_update
+                } else {
+                    components.iter().any(|c| &c.id == id && c.update_available)
+                }
+            });
+            (name.clone(), upd)
+        })
+        .collect();
+    let any_update = tier_updates.values().any(|v| *v);
     PackManifestInfo {
         schema: man.schema,
         serial: man.serial,
@@ -1125,6 +1187,8 @@ pub async fn pack_manifest() -> PackManifestInfo {
         engine_licence: "MIT".to_string(),
         components,
         tiers: man.tiers.clone(),
+        tier_updates,
+        update_available: any_update,
         recommended_tier: rec.tier.clone(),
         recommendation: rec,
         device,
@@ -1157,7 +1221,7 @@ pub async fn pack_install(
         .map_err(|_| "a pack install is already in progress".to_string())?;
     let _ = mgr.cancel_tx.send_replace(false);
 
-    let man = bundled_manifest();
+    let man = crate::pack_remote::effective_manifest();
     let roots = PackRoots::production();
     let ids =
         expand_selection(&man, args.tier.as_deref(), args.components.as_deref()).map_err(|e| e.to_string())?;
@@ -1297,7 +1361,8 @@ pub struct PackRemoveArgs {
 
 #[tauri::command]
 pub async fn pack_remove(args: PackRemoveArgs) -> Result<(), String> {
-    let man = bundled_manifest();
+    let man = crate::pack_remote::effective_manifest();
+    let bundled = bundled_manifest();
     let roots = PackRoots::production();
     if args.component == ENGINE_ID {
         let dir = roots.engines.join(&man.engine.tag);
@@ -1306,9 +1371,19 @@ pub async fn pack_remove(args: PackRemoveArgs) -> Result<(), String> {
         }
         return Ok(());
     }
-    let comp = find_component(&man, &args.component)
-        .ok_or_else(|| format!("unknown component '{}'", args.component))?;
-    remove_component(comp, &roots).map_err(|e| e.to_string())
+    // Remove every known target for this id (effective + bundled manifest),
+    // so an older installed file is cleaned up after a remote rename.
+    let comps: Vec<&Component> = [&man, &bundled]
+        .into_iter()
+        .filter_map(|m| find_component(m, &args.component))
+        .collect();
+    if comps.is_empty() {
+        return Err(format!("unknown component '{}'", args.component));
+    }
+    for comp in comps {
+        remove_component(comp, &roots).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------- tests
