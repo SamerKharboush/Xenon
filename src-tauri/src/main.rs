@@ -17,6 +17,7 @@ mod mcpui;
 mod permissions;
 mod presets;
 mod provider;
+mod reflex;
 mod runtime;
 mod screenshot;
 mod scripts;
@@ -202,6 +203,9 @@ fn main() -> anyhow::Result<()> {
             );
             let autostart = reflex_enabled && engine::installed_engine().is_some();
             app.manage(engine_mgr.clone());
+            app.try_state::<Runtime>()
+                .expect("runtime must be managed")
+                .attach_engine(engine_mgr.clone());
             if autostart {
                 let mgr = engine_mgr.clone();
                 tauri::async_runtime::spawn(async move {

@@ -496,6 +496,10 @@ pub struct XenonConfig {
     /// Reflex model id from the manifest ("" = per-CPU default).
     #[serde(default)]
     pub reflex_model: String,
+    /// E3 confidence threshold: escalate when the min tool/arg token
+    /// probability is below this (spec §4.4; calibrated later).
+    #[serde(default = "default_reflex_confidence")]
+    pub reflex_confidence: f32,
     /// Model ids whose licence the user has accepted.
     #[serde(default)]
     pub reflex_licence_accepted: Vec<String>,
@@ -555,6 +559,10 @@ pub struct XenonConfig {
 
 fn default_max_mcp_tools() -> usize {
     40
+}
+
+fn default_reflex_confidence() -> f32 {
+    0.5
 }
 
 fn default_true() -> bool {
@@ -664,6 +672,7 @@ impl Default for XenonConfig {
             unpersisted_secrets: std::collections::HashSet::new(),
             reflex_enabled: false,
             reflex_model: String::new(),
+            reflex_confidence: default_reflex_confidence(),
             reflex_licence_accepted: Vec::new(),
         }
     }

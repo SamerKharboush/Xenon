@@ -15,7 +15,7 @@ use crate::events::ToolCall;
 
 pub type ChatStream = Pin<Box<dyn Stream<Item = Result<ChatChunk>> + Send>>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatRole {
     System,
@@ -26,7 +26,7 @@ pub enum ChatRole {
 
 /// OpenAI message content: either a plain string or a list of parts
 /// (text + image_url) for vision messages.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MessageContent {
     Text(String),
@@ -45,19 +45,19 @@ impl From<&str> for MessageContent {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrl },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageUrl {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: MessageContent,
@@ -108,6 +108,11 @@ pub struct ChatRequest {
     /// Number of top alternatives to return per token (with `logprobs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_logprobs: Option<u8>,
+    /// Extra body fields merged into the request (e.g.
+    /// `{"chat_template_kwargs":{"enable_thinking":false}}` for Qwen3 / LFM3,
+    /// which think by default). Omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<Value>,
 }
 
 /// One token's log probability plus the top alternatives, as returned in
@@ -132,10 +137,11 @@ pub struct ChatResponse {
     pub tool_calls: Vec<crate::events::ToolCall>,
     /// Server-reported timings (llama-server `timings` object), when present.
     /// The engine manager reads `predicted_per_second` from here after warm-up.
+    #[allow(dead_code)]
     pub timings: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSchema {
     pub name: String,
     pub description: String,
@@ -789,6 +795,13 @@ impl OpenAICompatProvider {
         if let Some(top_logprobs) = req.top_logprobs {
             body["top_logprobs"] = serde_json::json!(top_logprobs);
         }
+        if let Some(extra) = &req.extra_body {
+            if let Some(map) = extra.as_object() {
+                for (k, v) in map {
+                    body[k] = v.clone();
+                }
+            }
+        }
         body
     }
 
@@ -960,6 +973,7 @@ mod tests {
             response_format: None,
             logprobs: None,
             top_logprobs: None,
+            extra_body: None,
         };
 
         assert_eq!(provider.base_url, "http://localhost:11434/v1");
@@ -1116,6 +1130,7 @@ mod tests {
             response_format: None,
             logprobs: None,
             top_logprobs: None,
+            extra_body: None,
         }
     }
 

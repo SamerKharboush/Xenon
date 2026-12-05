@@ -51,7 +51,7 @@ utterance (voice STT or text)
                  temperature 0, max_tokens 128, logprobs + top_logprobs 3,
                  byte-stable system prompt + tool list (prefix cache)
         decide(): accept ─► execute ─► cheap verify ─► ok ─► done
-                  escalate (E1–E7) ─┐
+                  escalate (E1–E8) ─┐
   └─► T2 thinker (existing Agent::run_utterance with the Thinker role chain),
         given "reflex tried X, escalated because Y" as context
 ```
@@ -80,7 +80,8 @@ Pure `fn match_intent(text: &str, cfg) -> Option<ToolCall>`; fuzzy matching like
   - E4 tool error or failed cheap verification (e.g. `frontmost_app` ≠ requested after open/switch);
   - E5 lexical cue (think, plan, research, why, compare, write…), > 25 words, or chained clauses;
   - E6 needs vision (`click`, `drag`, `look`, typing into an unknown field);
-  - E7 more than 2 reflex steps.
+  - E7 more than 2 reflex steps;
+  - E8 intent/tool mismatch — the utterance lacks a cue matching the chosen tool (e.g. `type_text` for "open Safari", `press_keys` without a key/modifier word, `open` without open/launch/start/run/show, `switch_app` without switch/go to/bring up/focus, `scroll` without a scroll cue, `remember` without remember/note/don't forget). Prevents the tiny model typing into the focused field.
 - Confirmation gates (D8) run exactly as in the agent loop.
 - Hand-off to T2 includes the reflex attempt and reason so T2 does not redo it.
 
@@ -109,7 +110,7 @@ Pure `fn match_intent(text: &str, cfg) -> Option<ToolCall>`; fuzzy matching like
 | DMG size | ≤ 70 MB | ≤ 70 MB |
 
 ## 6. Testing
-- Unit: `match_intent` table; `decide()` with synthetic responses for E1–E7; CPU-profile detection (mock sysctl); manifest SHA verification; request serialisation (tool_choice/logprobs/optional temperature).
+- Unit: `match_intent` table; `decide()` with synthetic responses for E1–E8; CPU-profile detection (mock sysctl); manifest SHA verification; request serialisation (tool_choice/logprobs/optional temperature).
 - Integration: mock OpenAI server returning tool calls + logprobs → reflex accept/escalate paths end to end, T2 receives hand-off context.
 - Engine: CI smoke test starts the packed `llama-server` with a tiny GGUF and calls `/v1/chat/completions` with tools on both arches; x86_64 pack must not use AVX2 in the baseline variant (run under `sysctl`-reported features / `-DGGML_AVX2=OFF` check).
 - Bench harness `scripts/stress/reflex-bench.sh`: 30 fixed utterances → tier, tool, latency; run on the Mac Pro and record in `docs/stress-report.md`.

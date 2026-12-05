@@ -262,6 +262,9 @@ pub struct Agent {
     vision_notice: AtomicBool,
     /// Task-scoped notes written by the `remember` tool.
     notes: Notes,
+    /// Escalation "thinker" chain (reflex tier T2). `None` = use the agent
+    /// provider (ADR-0003 fallback).
+    thinker: Option<Arc<dyn Provider>>,
 }
 
 impl Agent {
@@ -313,11 +316,33 @@ impl Agent {
             vision: AtomicBool::new(vision),
             vision_notice: AtomicBool::new(false),
             notes,
+            thinker: None,
         }
+    }
+
+    /// Attach the escalation "thinker" provider chain (reflex tier T2).
+    pub fn with_thinker_provider(mut self, provider: Arc<dyn Provider>) -> Self {
+        self.thinker = Some(provider);
+        self
+    }
+
+    /// The escalation "thinker" provider, if attached.
+    pub fn thinker_provider(&self) -> Option<&Arc<dyn Provider>> {
+        self.thinker.as_ref()
     }
 
     fn aborted(&self) -> bool {
         self.abort.load(Ordering::SeqCst)
+    }
+
+    /// The agent's configuration (reflex tier reads `reflex_confidence` etc.).
+    pub fn config(&self) -> &XenonConfig {
+        &self.config
+    }
+
+    /// The live tool registry (reflex filters it down to [`crate::reflex::REFLEX_SET`]).
+    pub fn tools(&self) -> &[Box<dyn Tool>] {
+        &self.tools
     }
 
     /// One planning call: a short numbered plan, spoken once before the first
@@ -344,6 +369,7 @@ impl Agent {
             response_format: None,
             logprobs: None,
             top_logprobs: None,
+            extra_body: None,
         };
         match self.chat_provider.chat(req).await {
             Ok(plan) if !plan.trim().is_empty() => Some(speakable_text(&plan)),
@@ -359,6 +385,7 @@ impl Agent {
     /// always accumulates the raw text. Returns the text and any tool calls.
     async fn chat_turn(
         &self,
+        provider: &Arc<dyn Provider>,
         messages: &[ChatMessage],
         native: bool,
         emit: &Sender<AgentAction>,
@@ -376,9 +403,10 @@ impl Agent {
             response_format: None,
             logprobs: None,
             top_logprobs: None,
+            extra_body: None,
         };
 
-        let mut stream = self.provider.chat_stream(req).await?;
+        let mut stream = provider.chat_stream(req).await?;
         let mut buffer = String::new();
         let mut full_content = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -469,6 +497,17 @@ impl Agent {
     /// so the model can react; the loop caps at `max_steps`. If the abort
     /// flag is set, the turn stops immediately.
     pub async fn run_utterance(&self, text: &str, emit: Sender<AgentAction>) -> Result<()> {
+        self.run_utterance_with(&self.provider, text, emit).await
+    }
+
+    /// Like [`run_utterance`], but on *provider* — the escalation "thinker"
+    /// chain (reflex tier T2).
+    pub async fn run_utterance_with(
+        &self,
+        provider: &Arc<dyn Provider>,
+        text: &str,
+        emit: Sender<AgentAction>,
+    ) -> Result<()> {
         let _ = emit
             .send(AgentAction::SetPetState(PetState::Thinking))
             .await;
@@ -519,7 +558,7 @@ impl Agent {
             }
             drop(notes);
 
-            let (content, tool_calls) = match self.chat_turn(&messages, native, &emit).await {
+            let (content, tool_calls) = match self.chat_turn(provider, &messages, native, &emit).await {
                 Ok(turn) => turn,
                 Err(e) => {
                     if native && is_tool_capability_error(&e) {

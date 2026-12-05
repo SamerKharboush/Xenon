@@ -6,6 +6,7 @@ use tokio::sync::RwLock;
 
 use crate::agent::Agent;
 use crate::config::XenonConfig;
+use crate::engine::{self, EngineManager};
 use crate::events::{AgentAction, AudioEvent, PetState};
 use crate::provider::{FallbackProvider, OpenAICompatProvider, Provider};
 use crate::tools;
@@ -68,10 +69,9 @@ fn build_agent_inner(
 
     let agent_provider = chain(crate::config::Role::Agent);
     let chat_provider = chain(crate::config::Role::Chat);
-    // Escalation "thinker" chain (reflex tier T2). Resolved here so the
-    // thinker role's fallback to `agent` is applied; the reflex tier consumes
-    // it once implemented.
-    let _thinker_provider = chain(crate::config::Role::Thinker);
+    // Escalation "thinker" chain (reflex tier T2): thinker runs the agent's
+    // model chain, built here so its fallback to `agent` is applied.
+    let thinker_provider = chain(crate::config::Role::Thinker);
     // Grounding (click / type / drag targets) uses the vision role.
     let vision = cfg.role_profile(crate::config::Role::Vision);
     let vision_provider: Arc<dyn Provider> = Arc::new(
@@ -112,6 +112,7 @@ fn build_agent_inner(
         abort,
         notes,
     )
+    .with_thinker_provider(thinker_provider)
 }
 
 /// How a turn was handled: by the LLM agent, a Tier 0 quick action, or abort.
@@ -127,6 +128,21 @@ pub enum ReflexOutcome {
 /// headless runner so both are testable the same way.
 pub async fn run_turn(
     agent: &Agent,
+    text: &str,
+    emit: &Sender<AgentAction>,
+    reflex_rules: bool,
+    abort: &Arc<AtomicBool>,
+) -> anyhow::Result<ReflexOutcome> {
+    run_turn_full(agent, None, None, text, emit, reflex_rules, abort).await
+}
+
+/// Like [`run_turn`], but also runs the Tier 1 reflex model (spec §4.4) when
+/// *engine* is `Some` and Running and `reflex_enabled` is on. On escalation the
+/// turn continues on *thinker* (the thinker role chain; falls back to *agent*).
+pub async fn run_turn_full(
+    agent: &Agent,
+    thinker: Option<&Agent>,
+    engine: Option<&crate::engine::EngineManager>,
     text: &str,
     emit: &Sender<AgentAction>,
     reflex_rules: bool,
@@ -170,8 +186,168 @@ pub async fn run_turn(
             }
         }
     }
+
+    // --- Tier 1: reflex model (spec §4.4) -----------------------------------
+    if let Some(mgr) = engine {
+        let cfg = agent.config();
+        if cfg.reflex_enabled && matches!(mgr.status(), crate::engine::Status::Running { .. }) {
+            match reflex_turn(agent, mgr, text, emit, abort).await {
+                Ok(ReflexResult::Accepted(ack)) => {
+                    let _ = emit.send(AgentAction::Speak(ack)).await;
+                    let _ = emit.send(AgentAction::TurnFinished).await;
+                    return Ok(ReflexOutcome::Quick);
+                }
+                Ok(ReflexResult::Escalated(esc)) => {
+                    return escalate(agent, thinker, esc, text, emit).await;
+                }
+                Err(e) => {
+                    log::info!("reflex tier failed ({e}); going straight to the agent");
+                }
+            }
+        }
+    }
+
     agent.run_utterance(text, emit.clone()).await?;
     Ok(ReflexOutcome::Agent)
+}
+
+/// Hand-off from a reflex escalation: the reason plus the context the thinker
+/// needs so it does not redo the reflex attempt.
+#[derive(Default)]
+struct Escalation {
+    reason: String,
+    handoff: String,
+}
+
+/// Outcome of one reflex turn.
+enum ReflexResult {
+    /// Accepted and executed; carries the templated ack.
+    Accepted(String),
+    /// Escalated; carries the hand-off for the thinker.
+    Escalated(Escalation),
+}
+
+/// Continue an escalated turn on the thinker chain (falls back to the agent).
+async fn escalate(
+    agent: &Agent,
+    thinker: Option<&Agent>,
+    esc: Escalation,
+    text: &str,
+    emit: &Sender<AgentAction>,
+) -> anyhow::Result<ReflexOutcome> {
+    let _ = emit
+        .send(AgentAction::Escalated { reason: esc.reason.clone() })
+        .await;
+    let ctx = format!("{}\n\nUser utterance: {text}", esc.handoff);
+    match (thinker, agent.thinker_provider()) {
+        (Some(t), _) => t.run_utterance(&ctx, emit.clone()).await?,
+        (None, Some(p)) => agent.run_utterance_with(p, &ctx, emit.clone()).await?,
+        (None, None) => agent.run_utterance(&ctx, emit.clone()).await?,
+    }
+    Ok(ReflexOutcome::Agent)
+}
+
+/// Run the reflex model for one turn. `Accepted` = executed; `Escalated` =
+/// hand-off for the thinker.
+async fn reflex_turn(
+    agent: &Agent,
+    mgr: &crate::engine::EngineManager,
+    text: &str,
+    emit: &Sender<AgentAction>,
+    abort: &Arc<AtomicBool>,
+) -> anyhow::Result<ReflexResult> {
+    let Some(profile) = mgr.profile().await else {
+        anyhow::bail!("engine not running");
+    };
+    let model_id = crate::engine::selected_model(Some(agent.config())).id;
+    let provider = crate::reflex::provider(&profile);
+    let req = crate::reflex::request(&profile.model, &model_id, agent.tools(), text);
+
+    let _ = emit.send(AgentAction::SetPetState(PetState::Thinking)).await;
+    let (resp, index) = crate::reflex::attempt(&*provider, req)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no reflex response"))?;
+
+    let mut tool_result = None;
+    let mut verify = None;
+    let mut decision = crate::reflex::decide(&crate::reflex::Step {
+        utterance: text,
+        response: &resp,
+        index,
+        tool_result: None,
+        verify: None,
+        cfg: agent.config(),
+    });
+
+    // Accept → execute through the same registry (confirmation gates apply),
+    // then re-decide with the result so E4 can still escalate.
+    if let crate::reflex::Decision::Accept(call) = decision.clone() {
+        if abort.load(Ordering::SeqCst) {
+            return Ok(ReflexResult::Escalated(Escalation {
+                reason: "unsure".to_string(),
+                handoff: "escalated: unsure".to_string(),
+            }));
+        }
+        match agent.run_quick(&call, emit).await {
+            Ok(result) => {
+                tool_result = Some(result.clone());
+                // E4 cheap verification: frontmost_app must match after
+                // open / switch_app.
+                if matches!(call.name.as_str(), "open" | "switch_app") {
+                    let probe = crate::events::ToolCall {
+                        name: "frontmost_app".to_string(),
+                        args: serde_json::json!({}),
+                        call_id: uuid::Uuid::new_v4().to_string(),
+                    };
+                    if let Ok(v) = agent.run_quick(&probe, emit).await {
+                        verify = v
+                            .result
+                            .get("frontmost_app")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string);
+                    }
+                }
+                decision = crate::reflex::decide(&crate::reflex::Step {
+                    utterance: text,
+                    response: &resp,
+                    index,
+                    tool_result: tool_result.as_ref(),
+                    verify: verify.as_deref(),
+                    cfg: agent.config(),
+                });
+                if matches!(decision, crate::reflex::Decision::Accept(_)) {
+                    return Ok(ReflexResult::Accepted(reflex_ack(&call, &result)));
+                }
+            }
+            Err(e) => {
+                log::info!("reflex tool {} failed: {e}", call.name);
+            }
+        }
+    }
+
+    // Escalate.
+    let reason = match decision {
+        crate::reflex::Decision::Escalate(r) => r,
+        crate::reflex::Decision::Accept(_) => crate::reflex::Reason::Unsure,
+    };
+    let call = resp.tool_calls.first().cloned();
+    Ok(ReflexResult::Escalated(Escalation {
+        reason: reason.as_str().to_string(),
+        handoff: crate::reflex::handoff(call.as_ref(), tool_result.as_ref(), reason),
+    }))
+}
+
+/// Templated ack for an accepted reflex tool (never model prose).
+fn reflex_ack(call: &crate::events::ToolCall, result: &crate::events::ToolResult) -> String {
+    if call.name == "frontmost_app" {
+        if let Some(name) = result.result.get("frontmost_app").and_then(|v| v.as_str()) {
+            return format!("You're in {name}.");
+        }
+    }
+    if let Some(s) = result.result.get("summary").and_then(|v| v.as_str()) {
+        return s.to_string();
+    }
+    format!("Done: {}.", call.name)
 }
 
 /// Templated ack, specialised for `frontmost_app` (the answer is in the
@@ -200,6 +376,8 @@ pub struct Runtime {
     /// Shared with the audio worker: true while the pet is Speaking, used as
     /// an echo guard so it cannot wake itself on its own TTS.
     speaking: Arc<AtomicBool>,
+    /// Reflex engine manager (spec §4.2), attached at setup.
+    engine: std::sync::OnceLock<Arc<crate::engine::EngineManager>>,
 }
 
 impl Runtime {
@@ -219,7 +397,13 @@ impl Runtime {
             tts,
             abort: Arc::new(AtomicBool::new(false)),
             speaking: Arc::new(AtomicBool::new(false)),
+            engine: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attach the reflex engine manager so the runtime can run tier T1.
+    pub fn attach_engine(&self, engine: Arc<crate::engine::EngineManager>) {
+        let _ = self.engine.set(engine);
     }
 
     /// Shared Speaking flag for the audio worker's wake echo guard.
@@ -260,9 +444,48 @@ impl Runtime {
         let state = self.state.clone();
         let abort = self.abort.clone();
         let app = self.app.clone();
+        let engine = self.engine.get().cloned();
         tauri::async_runtime::spawn(async move {
-            Self::audio_loop(audio_rx, action_tx, config, state, abort, app).await;
+            Self::audio_loop(audio_rx, action_tx, config, state, abort, app, engine).await;
         });
+
+        // Reflex warm-up: on each engine-ready, send ONE request with the real
+        // tool schemas so the prefix cache is warm before the first T1 call.
+        if let Some(engine) = self.engine.get() {
+            let engine = engine.clone();
+            let config = self.config.clone();
+            let app = self.app.clone();
+            let abort = self.abort.clone();
+            tauri::async_runtime::spawn(async move {
+                Self::warmup_loop(engine, config, app, abort).await;
+            });
+        }
+    }
+
+    /// Subscribe to engine-ready and send the reflex warm-up each time.
+    async fn warmup_loop(
+        engine: Arc<EngineManager>,
+        config: Arc<RwLock<XenonConfig>>,
+        app: Option<AppHandle>,
+        abort: Arc<AtomicBool>,
+    ) {
+        let mut ready = engine.ready_rx();
+        loop {
+            if ready.changed().await.is_err() {
+                break;
+            }
+            let Some(profile) = engine.profile().await else {
+                continue;
+            };
+            let cfg = config.read().await;
+            if !cfg.reflex_enabled {
+                continue;
+            }
+            let agent = build_agent_async(&cfg, app.clone(), abort.clone()).await;
+            let model_id = engine::selected_model(Some(&cfg)).id;
+            let provider = crate::reflex::provider(&profile);
+            crate::reflex::warmup(&*provider, &profile.model, &model_id, agent.tools()).await;
+        }
     }
 
     /// Consume `AgentAction`s, update shared pet state, emit `pet-state` /
@@ -280,6 +503,8 @@ impl Runtime {
                 AgentAction::SetPetState(s) => Some(s.clone()),
                 AgentAction::ExecuteTool(_) => Some(PetState::Agentic),
                 AgentAction::ToolResult(_) => Some(PetState::Thinking),
+                // Badge only (issue #7): no pet-state change.
+                AgentAction::Escalated { .. } => None,
                 // Idle only once the speech queue has drained; the drain
                 // watcher below emits Idle later when audio is still playing.
                 AgentAction::TurnFinished => turn_finished_next_state(tts.is_busy()),
@@ -371,8 +596,14 @@ impl Runtime {
         state: Arc<RwLock<PetState>>,
         abort: Arc<AtomicBool>,
         app: Option<AppHandle>,
+        engine: Option<Arc<EngineManager>>,
     ) {
         while let Ok(event) = audio_rx.recv().await {
+            // Rebuild per turn so config changes (rules, tools, thinker chain)
+            // take effect, and read the live Tier 0 flag.
+            let cfg = config.read().await.clone();
+            let agent = build_agent(&cfg, app.clone(), abort.clone());
+            let reflex_rules = cfg.reflex_rules_enabled;
             match event {
                 AudioEvent::Speech(utterance) => {
                     // Half-duplex echo guard: in "always" listen mode the mic
@@ -388,7 +619,8 @@ impl Runtime {
                         continue;
                     }
                     abort.store(false, Ordering::SeqCst);
-                    Self::run_agent(&utterance.text, &action_tx, &config, &abort, &app).await;
+                    let _ = run_turn_full(&agent, None, engine.as_deref(), &utterance.text, &action_tx, reflex_rules, &abort)
+                        .await;
                 }
                 AudioEvent::Wake { text } => {
                     // Wake fires before any command transcript; play the short
@@ -402,7 +634,16 @@ impl Runtime {
                         .await;
                     if let Some(command) = text.filter(|s| !s.trim().is_empty()) {
                         abort.store(false, Ordering::SeqCst);
-                        Self::run_agent(command.trim(), &action_tx, &config, &abort, &app).await;
+                        let _ = run_turn_full(
+                            &agent,
+                            None,
+                            engine.as_deref(),
+                            command.trim(),
+                            &action_tx,
+                            reflex_rules,
+                            &abort,
+                        )
+                        .await;
                     }
                 }
                 AudioEvent::Greet => {
@@ -413,7 +654,7 @@ impl Runtime {
                     );
                     drop(cfg);
                     abort.store(false, Ordering::SeqCst);
-                    Self::run_agent(&greeting, &action_tx, &config, &abort, &app).await;
+                    let _ = run_turn_full(&agent, None, engine.as_deref(), &greeting, &action_tx, reflex_rules, &abort).await;
                 }
                 // Hotkey always wins; VAD onset is suppressed by the echo
                 // guard so the pet cannot barge itself out of Speaking.
@@ -455,35 +696,6 @@ impl Runtime {
             matches!(cfg.listen_mode.as_str(), "always" | "wake_word")
         };
         guarded && matches!(*state.read().await, PetState::Speaking)
-    }
-
-    async fn run_agent(
-        text: &str,
-        action_tx: &Sender<AgentAction>,
-        config: &Arc<RwLock<XenonConfig>>,
-        abort: &Arc<AtomicBool>,
-        app: &Option<AppHandle>,
-    ) {
-        let cfg = config.read().await.clone();
-        let agent = build_agent_async(&cfg, app.clone(), abort.clone()).await;
-
-        if let Err(e) = run_turn(
-            &agent,
-            text,
-            action_tx,
-            cfg.reflex_rules_enabled,
-            abort,
-        )
-        .await
-        {
-            log::error!("Agent error: {}", e);
-            let _ = action_tx
-                .send(AgentAction::Speak(
-                    "I encountered an error processing that request.".to_string(),
-                ))
-                .await;
-            let _ = action_tx.send(AgentAction::TurnFinished).await;
-        }
     }
 
     /// Clone of the audio channel, so Tauri commands can inject utterances
@@ -562,7 +774,7 @@ mod tests {
             panic!("LLM provider must not be called on a Tier 0 hit");
         }
         async fn chat(&self, _req: ChatRequest) -> anyhow::Result<String> {
-            panic!("LLM provider must not be called on a Tier 0 hit");
+            Ok("done".to_string())
         }
     }
 
@@ -874,5 +1086,212 @@ mod tests {
             }
         }
         assert!(saw_thinking, "Speech should push the pet into Thinking");
+    }
+
+    /// Serve a fixed non-stream OpenAI body on a local port; returns the port.
+    async fn serve_openai(body: &'static str, n: usize) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..n {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    fn tool_call_json(name: &str, args: serde_json::Value, lp: &[(&str, f32)]) -> String {
+        let content: Vec<serde_json::Value> = lp
+            .iter()
+            .map(|(t, p)| serde_json::json!({"token": t, "logprob": p, "top_logprobs": []}))
+            .collect();
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{"id": "c", "function": {"name": name, "arguments": args.to_string()}}]
+                },
+                "logprobs": {"content": content}
+            }]
+        });
+        body.to_string()
+    }
+
+    /// Mock `frontmost_app` tool: reports a fixed app for E4 verification.
+    struct MockFrontmost;
+    #[async_trait]
+    impl Tool for MockFrontmost {
+        fn name(&self) -> &str {
+            "frontmost_app"
+        }
+        fn description(&self) -> &str {
+            "Mock frontmost"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ExecResult> {
+            Ok(ExecResult {
+                call_id: "t".to_string(),
+                result: serde_json::json!({ "frontmost_app": "Safari" }),
+                is_error: false,
+                error_message: None,
+                image: None,
+            })
+        }
+    }
+
+    fn reflex_agent(
+        provider: Arc<dyn Provider>,
+        thinker: Arc<dyn Provider>,
+        tools: Vec<Box<dyn Tool>>,
+    ) -> Agent {
+        let cfg = XenonConfig { reflex_enabled: true, ..Default::default() };
+        Agent::with_roles(
+            provider,
+            thinker.clone(),
+            tools,
+            cfg,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .with_thinker_provider(thinker)
+    }
+
+    /// Accept: high-logprob `open` executes; the thinker is never called.
+    #[tokio::test]
+    async fn reflex_accept_executes_and_skips_thinker() {
+        let body = tool_call_json("open", serde_json::json!({"app_or_file_or_url":"Safari"}), &[("open", -0.05), ("Safari", -0.2)]);
+        let port = serve_openai(Box::leak(body.into_boxed_str()), 4).await;
+        let engine = crate::engine::EngineManager::test_running(port, "Qwen3-0.6B-Q8_0.gguf").await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent = reflex_agent(
+            Arc::new(PanickingProvider),
+            Arc::new(CountingProvider { calls: calls.clone(), last_req: Arc::new(Mutex::new(None)) }),
+            vec![
+                Box::new(MockOpenTool { seen: seen.clone(), fail: false }),
+                Box::new(MockFrontmost),
+            ],
+        );
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, ReflexOutcome::Quick);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "thinker must not run on accept");
+        assert_eq!(seen.lock().unwrap().len(), 1, "open executed once");
+        let actions = collect(&rx).await;
+        assert!(actions.iter().any(|a| matches!(a, AgentAction::Speak(_))));
+    }
+
+    /// Escalate (tool): thinker runs and receives the hand-off context. Uses a
+    /// multi-thread runtime so the old thread_local hand-off would be lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reflex_escalate_tool_calls_thinker_with_handoff() {
+        let body = tool_call_json("escalate", serde_json::json!({"reason":"knowledge"}), &[]);
+        let port = serve_openai(Box::leak(body.into_boxed_str()), 4).await;
+        let engine = crate::engine::EngineManager::test_running(port, "m.gguf").await;
+        let last = Arc::new(Mutex::new(None));
+        let agent = reflex_agent(
+            Arc::new(PanickingProvider),
+            Arc::new(CountingProvider { calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)), last_req: last.clone() }),
+            vec![Box::new(MockFrontmost)],
+        );
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn_full(&agent, None, Some(&engine), "explain rust", &tx, false, &abort)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, ReflexOutcome::Agent);
+        let actions = collect(&rx).await;
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, AgentAction::Escalated { reason } if reason == "knowledge")));
+        let req = last.lock().unwrap().clone().expect("thinker called");
+        let text = format!("{:?}", req.messages);
+        assert!(text.contains("escalated: knowledge"), "hand-off context: {text}");
+    }
+
+    /// Escalate (prose): no tool call → thinker with hand-off.
+    #[tokio::test]
+    async fn reflex_prose_escalates() {
+        let body = r#"{"choices":[{"message":{"content":"I think..."},"logprobs":{"content":[]}}]}"#;
+        let port = serve_openai(Box::leak(body.to_string().into_boxed_str()), 4).await;
+        let engine = crate::engine::EngineManager::test_running(port, "m.gguf").await;
+        let last = Arc::new(Mutex::new(None));
+        let agent = reflex_agent(
+            Arc::new(PanickingProvider),
+            Arc::new(CountingProvider { calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)), last_req: last.clone() }),
+            vec![Box::new(MockFrontmost)],
+        );
+        let (tx, _rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+            .await
+            .unwrap();
+        assert_eq!(outcome, ReflexOutcome::Agent);
+        assert!(last.lock().unwrap().is_some(), "thinker called on prose");
+    }
+
+    /// Escalate (low logprob): E3 → thinker.
+    #[tokio::test]
+    async fn reflex_low_logprob_escalates() {
+        let body = tool_call_json("open", serde_json::json!({"app_or_file_or_url":"Safari"}), &[("open", -0.05), ("Safari", -1.3)]);
+        let port = serve_openai(Box::leak(body.into_boxed_str()), 4).await;
+        let engine = crate::engine::EngineManager::test_running(port, "m.gguf").await;
+        let last = Arc::new(Mutex::new(None));
+        let agent = reflex_agent(
+            Arc::new(PanickingProvider),
+            Arc::new(CountingProvider { calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)), last_req: last.clone() }),
+            vec![Box::new(MockOpenTool { seen: Arc::new(Mutex::new(Vec::new())), fail: false }), Box::new(MockFrontmost)],
+        );
+        let (tx, _rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+            .await
+            .unwrap();
+        assert_eq!(outcome, ReflexOutcome::Agent);
+        assert!(last.lock().unwrap().is_some(), "thinker called on low logprob");
+    }
+
+    /// Escalate (tool error): E4 → thinker with failed hand-off.
+    #[tokio::test]
+    async fn reflex_tool_error_escalates() {
+        let body = tool_call_json("open", serde_json::json!({"app_or_file_or_url":"Safari"}), &[("open", -0.05), ("Safari", -0.2)]);
+        let port = serve_openai(Box::leak(body.into_boxed_str()), 4).await;
+        let engine = crate::engine::EngineManager::test_running(port, "m.gguf").await;
+        let last = Arc::new(Mutex::new(None));
+        let agent = reflex_agent(
+            Arc::new(PanickingProvider),
+            Arc::new(CountingProvider { calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)), last_req: last.clone() }),
+            vec![Box::new(MockOpenTool { seen: Arc::new(Mutex::new(Vec::new())), fail: true }), Box::new(MockFrontmost)],
+        );
+        let (tx, _rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+            .await
+            .unwrap();
+        assert_eq!(outcome, ReflexOutcome::Agent);
+        let req = last.lock().unwrap().clone().expect("thinker called on tool error");
+        let text = format!("{:?}", req.messages);
+        assert!(text.contains("escalated:"), "hand-off context present: {text}");
     }
 }

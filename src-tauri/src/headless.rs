@@ -103,6 +103,7 @@ fn run(task: &str, profile: Option<&str>, cfg: &XenonConfig) -> i32 {
                         }
                     }
                     AgentAction::TurnFinished => println!("turn finished"),
+                    AgentAction::Escalated { reason } => println!("escalated: {reason}"),
                 }
             }
         });

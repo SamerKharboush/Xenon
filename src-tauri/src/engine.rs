@@ -17,13 +17,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
 
 use crate::config::{config_base, XenonConfig};
+#[cfg(test)]
 use crate::provider::{ChatMessage, ChatRequest, ChatRole, OpenAICompatProvider, Provider};
 use crate::ui::ArcRwLockConfig;
-
-/// Placeholder system prompt for the warm-up request. Issue #6 replaces it
-/// with the exact reflex prefix (byte-stable for the prefix cache).
-pub const REFLEX_WARMUP_PREFIX: &str =
-    "You are Xenon's reflex controller. Reply with a single tool call.";
 
 /// Tauri event carrying download progress to the UI.
 pub const DOWNLOAD_EVENT: &str = "reflex://download";
@@ -466,36 +462,6 @@ async fn poll_health(port: u16, timeout: Duration, stop: &mut watch::Receiver<bo
     }
 }
 
-/// One warm-up request through `OpenAICompatProvider` to fill the prefix
-/// cache; returns tok/s from the server timings when present.
-async fn warmup(port: u16, model_stem: &str) -> Option<f32> {
-    let provider = OpenAICompatProvider::new(format!("http://127.0.0.1:{port}/v1"), None);
-    let req = ChatRequest {
-        model: model_stem.to_string(),
-        messages: vec![ChatMessage::text(ChatRole::System, REFLEX_WARMUP_PREFIX)],
-        tools: None,
-        stream: false,
-        temperature: Some(0.0),
-        max_tokens: Some(8),
-        tool_choice: None,
-        response_format: None,
-        logprobs: None,
-        top_logprobs: None,
-    };
-    match provider.chat_response(req).await {
-        Ok(r) => r
-            .timings
-            .as_ref()
-            .and_then(|t| t.get("predicted_per_second"))
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32),
-        Err(e) => {
-            log::warn!("reflex warm-up request failed: {e}");
-            None
-        }
-    }
-}
-
 struct Inner {
     /// std Mutex: status is only ever locked for a single statement (no
     /// await while held), so sync locking is safe from both async and CLI
@@ -503,6 +469,10 @@ struct Inner {
     status: std::sync::Mutex<Status>,
     running: Mutex<Option<(u16, String)>>, // (port, model file stem)
     stop_tx: watch::Sender<bool>,
+    /// Incremented every time the child reaches Running (port + model stem
+    /// latched in `running`). The runtime subscribes to send the reflex
+    /// warm-up (real tool schemas) after each start/restart.
+    ready_tx: watch::Sender<u64>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     app: Option<tauri::AppHandle>,
     config: Option<ArcRwLockConfig>,
@@ -544,9 +514,10 @@ async fn supervise(
             }
             log::warn!("llama-server did not become healthy; restarting");
         } else {
-            let tok_s = warmup(spec.port, &model_stem).await;
             *inner.running.lock().await = Some((spec.port, model_stem.clone()));
-            *inner.status.lock().unwrap() = Status::Running { port: spec.port, tok_s };
+            *inner.status.lock().unwrap() = Status::Running { port: spec.port, tok_s: None };
+            // Signal the runtime to send the reflex warm-up (real prefix).
+            inner.ready_tx.send_modify(|n| *n += 1);
             let code = tokio::select! {
                 c = child.wait() => c,
                 _ = stop.changed() => {
@@ -628,6 +599,7 @@ impl EngineManager {
                 status: std::sync::Mutex::new(initial),
                 running: Mutex::new(None),
                 stop_tx: watch::channel(false).0,
+                ready_tx: watch::channel(0u64).0,
                 task: Mutex::new(None),
                 app,
                 config,
@@ -640,6 +612,22 @@ impl EngineManager {
 
     pub fn status(&self) -> Status {
         self.inner.status.lock().unwrap().clone()
+    }
+
+    /// Test seam: an engine that reports Running at *port* with *model* as the
+    /// model file stem, so the reflex branch of `run_turn_full` runs end-to-end
+    /// against a local mock OpenAI server. Never used in production.
+    #[cfg(test)]
+    pub async fn test_running(port: u16, model: &str) -> Arc<Self> {
+        let mgr = Self::with_parts(None, None, Arc::new(|_| unreachable!("test spawn")), SupervisorCfg::default());
+        *mgr.inner.status.lock().unwrap() = Status::Running { port, tok_s: None };
+        *mgr.inner.running.lock().await = Some((port, model.to_string()));
+        mgr
+    }
+
+    /// Subscribe to engine-ready notifications (each start/restart).
+    pub fn ready_rx(&self) -> watch::Receiver<u64> {
+        self.inner.ready_tx.subscribe()
     }
 
     /// The hidden `reflex-local` profile while Running; `None` otherwise.
@@ -1729,6 +1717,7 @@ mod tests {
             response_format: None,
             logprobs: Some(true),
             top_logprobs: Some(3),
+            extra_body: None,
         };
         let started = std::time::Instant::now();
         let resp = provider.chat_response(req).await.expect("completion");

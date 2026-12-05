@@ -33,6 +33,8 @@ pub enum AgentAction {
     ExecuteTool(ToolCall),
     /// A tool finished; `is_error` results are also fed back to the model.
     ToolResult(ToolResult),
+    /// The reflex tier escalated this turn to the thinker (issue #7 badge).
+    Escalated { reason: String },
     /// The agent turn is over; the pet returns to Idle.
     TurnFinished,
 }
@@ -46,7 +48,7 @@ pub enum PetState {
     Agentic,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub name: String,
     pub args: serde_json::Value,

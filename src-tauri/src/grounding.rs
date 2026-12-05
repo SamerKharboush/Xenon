@@ -49,6 +49,7 @@ pub async fn ground(
         response_format: None,
         logprobs: None,
         top_logprobs: None,
+        extra_body: None,
     };
 
     let response = provider.chat(req).await?;
