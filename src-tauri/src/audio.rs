@@ -32,6 +32,7 @@ use crate::audio_dsp::{
     WAKE_TRANSCRIBE_MS,
 };
 use crate::config::XenonConfig;
+use crate::duplex::{BargeIn, PreRoll};
 use crate::events::{AudioEvent, Utterance};
 use crate::voice;
 
@@ -42,6 +43,8 @@ const VAD_WINDOW: usize = 512;
 const VAD_STRIDE_MS: u32 = 300;
 /// Pre-roll kept before an onset (milliseconds) for cleaner transcription.
 const PRE_ROLL_MS: u32 = 300;
+/// Pre-roll kept for barge-in utterances (spec §6: 500 ms).
+const PRE_ROLL_BARGE_MS: u64 = 500;
 /// Hotkey force-listen closes after this long with no speech.
 const FORCE_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// After the wake word, wait this long for the command before re-arming.
@@ -77,11 +80,12 @@ impl AudioPipeline {
         app: AppHandle,
         config: Arc<RwLock<XenonConfig>>,
         speaking: Arc<AtomicBool>,
+        tts: Arc<crate::tts::Tts>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("xenon-audio".into())
-            .spawn(move || worker(cmd_rx, app, config, audio_tx, speaking))
+            .spawn(move || worker(cmd_rx, app, config, audio_tx, speaking, tts))
             .expect("spawn audio worker");
         Self { cmd_tx }
     }
@@ -151,6 +155,22 @@ struct Worker {
     /// Rolling wall-clock window + time spent in wake STT, for the duty cap.
     wake_duty_window_start: Instant,
     wake_duty_stt: Duration,
+    /// Duplex barge-in detector on the cleaned signal (spec §6).
+    barge_in: BargeIn,
+    /// 500 ms pre-roll of 16 kHz samples; a barge-in utterance starts from
+    /// its first syllable.
+    pre_roll: PreRoll,
+    /// True while the pet is Speaking and a barge-in can fire.
+    barge_in_armed: bool,
+    /// macOS VoiceProcessingIO handle when AEC capture is active. Boxed so
+    /// the (non-Clone) unit lives exactly as long as the capture.
+    #[cfg(target_os = "macos")]
+    vpio: Option<Box<crate::vpio::VpioCapture>>,
+    /// Shared with the TTS worker: routes playback through the VPIO output
+    /// element (AEC reference) while capture is active.
+    tts: Arc<crate::tts::Tts>,
+    /// Scratch buffer reused by the VPIO ring drain (no alloc per tick).
+    vpio_drain: Vec<f32>,
 }
 
 /// Mic-open retry schedule: start at 5 s, double each failure, cap at 30 s.
@@ -194,6 +214,7 @@ fn worker(
     config: Arc<RwLock<XenonConfig>>,
     audio_tx: Sender<AudioEvent>,
     speaking: Arc<AtomicBool>,
+    tts: Arc<crate::tts::Tts>,
 ) {
     // Start in hotkey mode by default; always-on opens below.
     let initial_cfg = config.try_read().map(|c| c.clone()).unwrap_or_default();
@@ -244,6 +265,13 @@ fn worker(
         noise_gate: NoiseGate::new(),
         wake_duty_window_start: Instant::now(),
         wake_duty_stt: Duration::ZERO,
+        barge_in: BargeIn::new(),
+        pre_roll: PreRoll::new(PRE_ROLL_BARGE_MS),
+        barge_in_armed: false,
+        tts,
+        vpio_drain: Vec::new(),
+        #[cfg(target_os = "macos")]
+        vpio: None,
     };
 
     // Wake-word mode keeps capture + VAD warm but the main STT model lazy.
@@ -266,11 +294,39 @@ impl Worker {
     /// One loop tick. Returns `false` when the worker should exit.
     fn poll_events(&mut self) -> bool {
         // Block briefly for audio (keeps tokens flowing), then check commands.
-        let timeout = if self.stream.is_some() {
+        let timeout = if self.capture_open() {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(200)
         };
+        // macOS VPIO path: drain the real-time ring filled by the audio
+        // callback (no channels, no allocation on the audio thread).
+        #[cfg(target_os = "macos")]
+        if self.vpio.is_some() {
+            let mut frames = std::mem::take(&mut self.vpio_drain);
+            frames.clear();
+            if let Some(v) = self.vpio.as_ref() {
+                v.pop_captured(&mut frames);
+            }
+            if !frames.is_empty() {
+                self.on_frames(&frames);
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.vpio_drain = frames;
+        } else if let Some(rx) = &self.frame_rx {
+            match rx.recv_timeout(timeout) {
+                Ok(frames) => self.on_frames(&frames),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.close_session();
+                    return true;
+                }
+            }
+        } else {
+            std::thread::sleep(timeout);
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(rx) = &self.frame_rx {
             match rx.recv_timeout(timeout) {
                 Ok(frames) => self.on_frames(&frames),
@@ -339,7 +395,7 @@ impl Worker {
                     self.mic_retry_at = None;
                 }
             }
-            if device_changed && self.stream.is_some() {
+            if device_changed && self.capture_open() {
                 // Model paths changing mid-run: drop the stream so it reopens
                 // fresh against the (possibly new) device config.
                 self.stream_failed.store(true, Ordering::SeqCst);
@@ -358,7 +414,7 @@ impl Worker {
         // Barge-in: tell the runtime to swap Speaking -> Listening. If TTS is
         // playing, task 3 stops it here (see runtime presentation_loop hook).
         self.emit(AudioEvent::ForceListen);
-        if self.preloaded && self.stream.is_some() {
+        if self.preloaded && self.capture_open() {
             // Warm mic from preload(): reuse the stream instead of reopening.
             self.preloaded = false;
             self.force = true;
@@ -445,12 +501,25 @@ impl Worker {
             // Listening transition from the Wake event; always mode stays Idle.
             self.emit(AudioEvent::Listening);
         }
-        if self.stream.is_some() {
+        if self.capture_open() {
             log::info!(
                 "audio: capture open (force={force}, rate={} Hz)",
                 self.native_rate
             );
         }
+    }
+
+
+    /// True while any capture (cpal or VPIO) is open.
+    fn capture_open(&self) -> bool {
+        if self.stream.is_some() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.vpio.is_some() {
+            return true;
+        }
+        false
     }
 
     /// One-shot user notice for a mic-open failure, distinguishing a missing
@@ -500,6 +569,11 @@ impl Worker {
         // Dropping the stream + frame channel also detaches the cpal callback.
         self.stream = None;
         self.frame_rx = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.vpio = None;
+            self.tts.set_vpio_sink(None);
+        }
         self.input_buf.clear();
         self.captured.clear();
         self.seg.reset();
@@ -508,6 +582,9 @@ impl Worker {
         self.since_vad = 0;
         self.force = false;
         self.preloaded = false;
+        self.pre_roll.clear();
+        self.barge_in.reset();
+        self.barge_in_armed = false;
         // Note: mic_want_open is intentionally NOT cleared here — open_session
         // sets it and the retry loop owns it. Only a config change to hotkey
         // mode or worker exit clears it.
@@ -515,6 +592,30 @@ impl Worker {
 
     /// Build and play a cpal input stream, wiring a fresh frame channel.
     fn open_capture(&mut self) -> Result<()> {
+        // Prefer Apple Voice Processing I/O (kAudioUnitSubType_VoiceProcessingIO):
+        // hardware echo cancellation + noise suppression for the default mic.
+        // Falls back to plain cpal (no AEC) when VPIO cannot initialise.
+        #[cfg(target_os = "macos")]
+        if self.cfg.voice_aec {
+            let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<f32>>(64);
+            match crate::vpio::VpioCapture::start(None) {
+                Ok(v) => {
+                    // AEC reference: TTS renders through this unit's output.
+                    self.tts.set_vpio_sink(Some(v.playback()));
+                    // Real-time capture uses the SPSC ring; drop the unused
+                    // channel (kept for symmetry; nothing sends on it).
+                    drop(frame_tx);
+                    drop(frame_rx);
+                    self.native_rate = v.native_rate();
+                    self.vpio = Some(Box::new(v));
+                    return Ok(());
+                }
+                Err(e) => log::warn!(
+                    "audio: VoiceProcessingIO unavailable ({e:#}); \
+                     falling back to cpal capture (no echo cancellation)"
+                ),
+            }
+        }
         log::info!("audio: opening microphone…");
         let t0 = std::time::Instant::now();
         let host = cpal::default_host();
@@ -662,6 +763,10 @@ impl Worker {
             let block = std::mem::take(&mut self.input_buf);
             let r16 = resample_linear(&block, self.native_rate, TARGET_RATE);
             self.captured.extend_from_slice(&r16);
+            if self.speaking.load(Ordering::Relaxed) {
+                // Duplex: keep the last 500 ms for barge-in pre-roll.
+                self.pre_roll.push(&r16);
+            }
             self.since_vad += r16.len();
             if self.captured.len() >= MIN_VAD_SAMPLES && self.since_vad >= vad_need {
                 self.run_vad();
@@ -704,6 +809,27 @@ impl Worker {
             let was_wake_speaking = self.wake_seg.in_speech();
             let mut segment: Option<Vec<f32>> = None;
             let mut wake_segment = false;
+
+            // --- Duplex barge-in (spec §6) -----------------------------------
+            // On the cleaned signal, while the pet is Speaking: VAD speech for
+            // `voice_barge_in_ms` stops TTS + captures from speech start.
+            let speaking_now = self.speaking.load(Ordering::Relaxed);
+            if speaking_now && !self.barge_in_armed {
+                self.barge_in_armed = true;
+                self.barge_in.reset();
+            }
+            if self.barge_in_armed {
+                let speech = *p >= 0.5;
+                if self.barge_in.push(speech, self.cfg.voice_barge_in_ms) {
+                    self.barge_in_armed = false;
+                    let pre = self.pre_roll.snapshot();
+                    self.emit_barge_in(pre);
+                }
+            }
+            if !speaking_now && self.barge_in_armed {
+                self.barge_in_armed = false;
+                self.barge_in.reset();
+            }
 
             if !wake_listening {
                 if let Some((start, end)) = self.seg.push(*p) {
@@ -769,6 +895,25 @@ impl Worker {
             self.frames_committed += 1;
         }
         self.frames_committed = probs.len();
+    }
+
+    /// Emit `AudioEvent::ForceListen` for a duplex barge-in. *pre* is the
+    /// 500 ms pre-roll (16 kHz); it is queued ahead of newly captured audio
+    /// so the user's first syllables are not lost. The runtime stops TTS on
+    /// this event (Speaking → Listening).
+    fn emit_barge_in(&mut self, pre: Vec<f32>) {
+        log::info!(
+            "audio: barge-in fired ({} ms pre-roll kept)",
+            pre.len() * 1000 / TARGET_RATE as usize
+        );
+        // Re-seed capture with the pre-roll so the utterance keeps its start;
+        // reset segmenter indices to match the re-seeded buffer.
+        self.input_buf.clear();
+        self.seg.reset();
+        self.frames_committed = 0;
+        self.since_vad = 0;
+        self.captured.splice(0..0, pre);
+        self.emit(AudioEvent::ForceListen);
     }
 
     fn on_segment(&mut self, audio: &[f32]) {
@@ -969,6 +1114,10 @@ impl Worker {
     }
 
     fn tick_timers(&mut self) {
+        // Barge-in pre-roll is only meaningful while Speaking.
+        if !self.speaking.load(Ordering::Relaxed) && self.pre_roll.len() > 0 {
+            self.pre_roll.clear();
+        }
         // Idle-unload the STT model after N minutes.
         if let Some(last) = self.stt_last_used {
             let idle = Duration::from_secs(self.cfg.stt_unload_minutes.saturating_mul(60));
@@ -999,7 +1148,7 @@ impl Worker {
             // Keep the timer warm while speech is ongoing.
             self.last_speech = Instant::now();
         }
-        if self.stream.is_some()
+        if self.capture_open()
             && self.force
             && self.last_speech.elapsed() >= FORCE_IDLE_TIMEOUT
         {
@@ -1009,7 +1158,7 @@ impl Worker {
         // every tick) can't make idle CPU grow without bound. When no segment is
         // open, keep only the last few seconds. A segment in progress is bounded
         // by its own max_frames cap and clears on close, so it needs no trim.
-        if self.stream.is_some() && !self.seg.in_speech() && !self.wake_seg.in_speech() {
+        if self.capture_open() && !self.seg.in_speech() && !self.wake_seg.in_speech() {
             let keep = ((TARGET_RATE as u64) * IDLE_KEEP_MS / 1000) as usize;
             if self.captured.len() > keep {
                 let drop = self.captured.len() - keep;
@@ -1040,7 +1189,7 @@ impl Worker {
         }
 
         // If the mic is already open, nothing to do.
-        if self.stream.is_some() && !stream_broken {
+        if self.capture_open() && !stream_broken {
             return;
         }
 
@@ -1054,9 +1203,13 @@ impl Worker {
 
         // Device change / stream error: reopen now. If a stream is somehow
         // still present, drop it first.
-        if self.stream.is_some() {
+        if self.capture_open() {
             self.stream = None;
             self.frame_rx = None;
+            #[cfg(target_os = "macos")]
+            {
+                self.vpio = None;
+            }
         }
 
         match self.open_capture() {

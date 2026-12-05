@@ -9,3 +9,6 @@
 /// Built-in mock MCP server (`mcp_mock`). Declared here as well as in
 /// `main.rs` so `tests/mcp_mock.rs` can drive it without a separate binary.
 pub mod mcp_mock;
+#[cfg(target_os = "macos")]
+pub mod vpio;
+pub mod vpio_out;

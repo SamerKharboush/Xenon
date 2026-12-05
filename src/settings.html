@@ -296,6 +296,12 @@
             </div>
 
             <div class="field">
+                <label for="reflex_idle_minutes">Reflex idle minutes</label>
+                <input type="number" id="reflex_idle_minutes" min="0" step="1">
+                <div class="hint">Stop the local quick model after this long without a turn to save memory. 0 = never. Default: 15. Restarts on next turn.</div>
+            </div>
+
+            <div class="field">
                 <label for="reflex_quality">Speed ↔ quality</label>
                 <input type="range" id="reflex_quality" min="0" max="1" step="0.01">
                 <div class="hint" id="reflex-quality-hint"></div>
@@ -349,6 +355,21 @@
             <div class="checkbox-field">
                 <input type="checkbox" id="tts_enabled">
                 <label for="tts_enabled">Speak replies aloud (neural voice)</label>
+            </div>
+            <div class="checkbox-field">
+                <input type="checkbox" id="voice_aec">
+                <label for="voice_aec">Echo cancellation</label>
+                <div class="hint">Cancel the pet's own voice from the mic (macOS VoiceProcessingIO). Falls back to plain capture when unavailable.</div>
+            </div>
+            <div class="checkbox-field">
+                <input type="checkbox" id="voice_backchannel">
+                <label for="voice_backchannel">Backchannel</label>
+                <div class="hint">Play one short "mm, one sec" filler if a slow reply produces no sound for 1.2 s.</div>
+            </div>
+            <div class="field">
+                <label for="voice_barge_in_ms">Barge-in min speech ms</label>
+                <input type="number" id="voice_barge_in_ms" min="0" step="10">
+                <div class="hint">Speech longer than this while the pet is talking cuts it off (default 250).</div>
             </div>
             <div class="field">
                 <label for="tts_kind">Voice Model</label>
@@ -1153,6 +1174,9 @@
                 document.getElementById('voice_enabled').checked = config.voice_enabled !== false;
                 document.getElementById('wake_word_enabled').checked = config.wake_word_enabled !== false;
                 document.getElementById('tts_enabled').checked = config.tts_enabled !== false;
+                document.getElementById('voice_aec').checked = config.voice_aec !== false;
+                document.getElementById('voice_backchannel').checked = config.voice_backchannel !== false;
+                document.getElementById('voice_barge_in_ms').value = config.voice_barge_in_ms ?? 250;
                 document.getElementById('tts_kind').value = config.tts_kind || '';
                 document.getElementById('tts_model_dir').value = config.tts_model_dir || '';
                 document.getElementById('tts_speaker_id').value = config.tts_speaker_id ?? 0;
@@ -1179,6 +1203,7 @@
                 document.getElementById('reflex_rules_enabled').checked = config.reflex_rules_enabled !== false;
                 document.getElementById('reflex_enabled').checked = config.reflex_enabled === true;
                 document.getElementById('reflex_daily_cap').value = config.reflex_daily_cap ?? 200;
+                document.getElementById('reflex_idle_minutes').value = config.reflex_idle_minutes ?? 15;
                 document.getElementById('reflex_quality').value = config.reflex_quality ?? 0.5;
                 document.getElementById('reflex_model').value = config.reflex_model || '';
                 document.getElementById('reflex_thinker').value = (config.roles || {}).thinker || '';
@@ -1398,6 +1423,9 @@
             config.voice_enabled = document.getElementById('voice_enabled').checked;
             config.wake_word_enabled = document.getElementById('wake_word_enabled').checked;
             config.tts_enabled = document.getElementById('tts_enabled').checked;
+            config.voice_aec = document.getElementById('voice_aec').checked;
+            config.voice_backchannel = document.getElementById('voice_backchannel').checked;
+            config.voice_barge_in_ms = Number(document.getElementById('voice_barge_in_ms').value) || 250;
             config.tts_kind = document.getElementById('tts_kind').value;
             config.tts_model_dir = document.getElementById('tts_model_dir').value.trim();
             config.tts_speaker_id = Number(document.getElementById('tts_speaker_id').value) || 0;
@@ -1424,6 +1452,7 @@
             config.reflex_rules_enabled = document.getElementById('reflex_rules_enabled').checked;
             config.reflex_enabled = document.getElementById('reflex_enabled').checked;
             config.reflex_daily_cap = Number(document.getElementById('reflex_daily_cap').value) || 0;
+            config.reflex_idle_minutes = Number(document.getElementById('reflex_idle_minutes').value) || 0;
             config.reflex_quality = Number(document.getElementById('reflex_quality').value);
             config.reflex_model = document.getElementById('reflex_model').value;
             config.roles = config.roles || {};

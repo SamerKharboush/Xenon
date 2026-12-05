@@ -4,6 +4,7 @@ mod audio_dsp;
 mod browser;
 mod config;
 mod cursor;
+mod duplex;
 mod engine;
 mod events;
 mod gate;
@@ -29,6 +30,9 @@ mod ui;
 mod updater;
 mod voice;
 mod webtools;
+#[cfg(target_os = "macos")]
+mod vpio;
+mod vpio_out;
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime as TauriRuntime};
@@ -160,6 +164,10 @@ fn main() -> anyhow::Result<()> {
 
             // Real Audio Pipeline: cpal capture -> VAD -> STT, plus the
             // global-hotkey force-listen. Runs on its own dedicated thread.
+            let tts_handle = app
+                .try_state::<Runtime>()
+                .expect("runtime must be managed")
+                .tts_handle();
             let audio_pipeline = Arc::new(AudioPipeline::new(
                 // We need audio_sender before the Runtime is managed; grab it
                 // from the audio pipeline's sender directly.
@@ -171,6 +179,7 @@ fn main() -> anyhow::Result<()> {
                 app.try_state::<Runtime>()
                     .expect("runtime must be managed")
                     .speaking_flag(),
+                tts_handle,
             ));
 
             // Cmd+Shift+Space force-listen (barge-in from Speaking).

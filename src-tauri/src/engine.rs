@@ -481,6 +481,8 @@ struct Inner {
     /// Manifest in use. Production: embedded `manifest()`. Tests: injected
     /// (placeholder shas, local URLs) so nothing can reach the network.
     manifest: Manifest,
+    /// Monotonic clock of the most recent turn (reflex idle-stop, issue #14).
+    last_turn: std::sync::Mutex<std::time::Instant>,
 }
 
 async fn supervise(
@@ -606,12 +608,23 @@ impl EngineManager {
                 spawn,
                 sup,
                 manifest,
+                last_turn: std::sync::Mutex::new(std::time::Instant::now()),
             }),
         })
     }
 
     pub fn status(&self) -> Status {
         self.inner.status.lock().unwrap().clone()
+    }
+
+    /// Mark a conversation turn now (reflex idle-stop timer resets).
+    pub fn note_turn(&self) {
+        *self.inner.last_turn.lock().unwrap() = std::time::Instant::now();
+    }
+
+    /// When the most recent turn happened (manager construction if none yet).
+    pub fn last_turn(&self) -> std::time::Instant {
+        *self.inner.last_turn.lock().unwrap()
     }
 
     /// Test seam: an engine that reports Running at *port* with *model* as the

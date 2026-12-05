@@ -3459,6 +3459,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
+ "dispatch2",
  "libc",
  "objc2",
  "objc2-core-audio",
@@ -4575,6 +4577,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rtrb"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "rustc-hash"
@@ -7331,6 +7339,7 @@ dependencies = [
  "block2",
  "chrono",
  "core-graphics 0.24.0",
+ "coreaudio-rs",
  "cpal",
  "dirs 5.0.1",
  "enigo",
@@ -7346,9 +7355,11 @@ dependencies = [
  "log",
  "objc2",
  "objc2-app-kit",
+ "objc2-audio-toolbox",
  "objc2-av-foundation",
  "objc2-foundation",
  "reqwest 0.12.28",
+ "rtrb",
  "semver",
  "serde",
  "serde_json",
