@@ -29,13 +29,10 @@ jobs:
       - name: Repair sherpa-onnx prebuilt cache
         working-directory: src-tauri
         run: |
-          if [ -d target ]; then
-            # The prebuilt dir sits next to the profile dirs (target/ or target/<triple>/).
-            find target -type d \( -path '*/build/sherpa-onnx-sys-*' -o -path '*/.fingerprint/sherpa-onnx-sys-*' \) -prune 2>/dev/null |
-              while read -r d; do
-                root="${d%%/build/*}"; root="${root%%/.fingerprint/*}"; root="${root%/*}"
-                [ -d "$root/sherpa-onnx-prebuilt" ] || [ -d target/sherpa-onnx-prebuilt ] || rm -rf "$d"
-              done
+          # Keep the cached prebuilt only if its static libraries are really there.
+          if ! ls target/sherpa-onnx-prebuilt/*/lib/libsherpa-onnx-c-api.a >/dev/null 2>&1 \
+             && ! ls target/*/sherpa-onnx-prebuilt/*/lib/libsherpa-onnx-c-api.a >/dev/null 2>&1; then
+            find target -type d \( -name 'sherpa-onnx-prebuilt' -o -path '*/build/sherpa-onnx-sys-*' -o -path '*/.fingerprint/sherpa-onnx-sys-*' \) -prune -exec rm -rf {} + 2>/dev/null || true
           fi
 
       - name: Build
