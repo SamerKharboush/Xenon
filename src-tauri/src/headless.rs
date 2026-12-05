@@ -109,11 +109,30 @@ fn run(task: &str, profile: Option<&str>, cfg: &XenonConfig) -> i32 {
 
         println!("task: {task}");
         let agent_outcome = outcome.clone();
-        if let Err(e) = agent.run_utterance(task, tx).await {
-            eprintln!("error: agent turn failed: {e}");
-            let mut out = agent_outcome.lock().unwrap();
-            if *out == Outcome::Incomplete {
-                *out = Outcome::Failed;
+        let turn = crate::runtime::run_turn(
+            &agent,
+            task,
+            &tx,
+            cfg.reflex_rules_enabled,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        match turn {
+            Ok(crate::runtime::ReflexOutcome::Quick) => {
+                println!("quick action (no LLM call)");
+                *agent_outcome.lock().unwrap() = Outcome::Done;
+            }
+            Ok(crate::runtime::ReflexOutcome::Aborted) => {
+                println!("aborted");
+                *agent_outcome.lock().unwrap() = Outcome::Done;
+            }
+            Ok(crate::runtime::ReflexOutcome::Agent) => {}
+            Err(e) => {
+                eprintln!("error: agent turn failed: {e}");
+                let mut out = agent_outcome.lock().unwrap();
+                if *out == Outcome::Incomplete {
+                    *out = Outcome::Failed;
+                }
             }
         }
         let _ = printer.await;

@@ -8,6 +8,7 @@ mod events;
 mod grounding;
 mod headless;
 mod hub;
+mod intent;
 mod mcp;
 mod mcp_import;
 mod mcp_mock;

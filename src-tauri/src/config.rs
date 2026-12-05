@@ -485,6 +485,9 @@ pub struct XenonConfig {
     /// default: it needs a per-browser macOS permission the user must grant.
     #[serde(default)]
     pub browser_eval_enabled: bool,
+    /// Reflex tier T0: match simple commands with rules and skip the LLM.
+    #[serde(default = "default_true")]
+    pub reflex_rules_enabled: bool,
     // --- voice ---
     /// Wake phrase. Empty means the built-in default: "hey {pet_name}", which
     /// live-updates when the pet is renamed. A non-empty value is treated as
@@ -632,6 +635,7 @@ impl Default for XenonConfig {
             roles: AgentRoles::default(),
             allow_scripts: false,
             browser_eval_enabled: false,
+            reflex_rules_enabled: true,
             wake_phrase: String::new(),
             wake_sensitivity: default_wake_sensitivity(),
             wake_chime: true,

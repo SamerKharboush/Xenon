@@ -251,6 +251,11 @@
                 <label for="allow_scripts">Allow run_script (AppleScript / shell)</label>
             </div>
             <div class="hint">Off by default. When on, every call asks you to confirm the exact code in a dialog.</div>
+            <div class="checkbox-field">
+                <input type="checkbox" id="reflex_rules_enabled">
+                <label for="reflex_rules_enabled">Instant commands (no AI for simple commands)</label>
+            </div>
+            <div class="hint">Handles "open Safari", "scroll down", "press command tab" and similar instantly, without calling the AI. On by default.</div>
         </div>
 
         <div class="section">
@@ -1111,6 +1116,7 @@
                 document.getElementById('auto_check_updates').checked = config.auto_check_updates !== false;
                 document.getElementById('browser_eval_enabled').checked = config.browser_eval_enabled === true;
                 document.getElementById('allow_scripts').checked = config.allow_scripts === true;
+                document.getElementById('reflex_rules_enabled').checked = config.reflex_rules_enabled !== false;
                 document.getElementById('web_tools_enabled').checked = config.web_tools_enabled !== false;
                 document.getElementById('searxng_url').value = config.searxng_url || '';
 
@@ -1211,6 +1217,7 @@
             config.auto_check_updates = document.getElementById('auto_check_updates').checked;
             config.browser_eval_enabled = document.getElementById('browser_eval_enabled').checked;
             config.allow_scripts = document.getElementById('allow_scripts').checked;
+            config.reflex_rules_enabled = document.getElementById('reflex_rules_enabled').checked;
             config.web_tools_enabled = document.getElementById('web_tools_enabled').checked;
             config.searxng_url = document.getElementById('searxng_url').value.trim();
             updateConfigFieldFromInputs();

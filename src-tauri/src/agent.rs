@@ -445,6 +445,25 @@ impl Agent {
         result
     }
 
+    /// Execute a Tier 0 intent hit through the same tool registry (and its
+    /// confirmation / `allow_scripts` gates) the agent loop uses. `Err` carries
+    /// the tool error message so the caller can fall back to the LLM.
+    pub async fn run_quick(
+        &self,
+        tool_call: &ToolCall,
+        emit: &Sender<AgentAction>,
+    ) -> Result<ToolResult, String> {
+        let result = self.run_tool(tool_call, emit).await;
+        if result.is_error {
+            Err(result
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "tool error".to_string()))
+        } else {
+            Ok(result)
+        }
+    }
+
     /// Run a full ReAct turn for *text*, streaming sentences to *emit* as
     /// they are recognised. Tool errors are fed back into the conversation
     /// so the model can react; the loop caps at `max_steps`. If the abort

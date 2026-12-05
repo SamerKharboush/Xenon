@@ -114,6 +114,77 @@ fn build_agent_inner(
     )
 }
 
+/// How a turn was handled: by the LLM agent, a Tier 0 quick action, or abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflexOutcome {
+    Agent,
+    Quick,
+    Aborted,
+}
+
+/// One utterance: try the Tier 0 intent rules first (spec §4.1), fall back to
+/// the LLM agent on a miss or tool error. Shared by the pet runtime and the
+/// headless runner so both are testable the same way.
+pub async fn run_turn(
+    agent: &Agent,
+    text: &str,
+    emit: &Sender<AgentAction>,
+    reflex_rules: bool,
+    abort: &Arc<AtomicBool>,
+) -> anyhow::Result<ReflexOutcome> {
+    if reflex_rules {
+        if let Some(hit) = crate::intent::match_intent(text) {
+            if hit.tool == crate::intent::ABORT_TOOL {
+                abort.store(true, Ordering::SeqCst);
+                let _ = emit.send(AgentAction::Speak(hit.ack)).await;
+                let _ = emit.send(AgentAction::TurnFinished).await;
+                return Ok(ReflexOutcome::Aborted);
+            }
+            let call = crate::events::ToolCall {
+                name: hit.tool.clone(),
+                args: hit.args.clone(),
+                call_id: uuid::Uuid::new_v4().to_string(),
+            };
+            let _ = emit
+                .send(AgentAction::SetPetState(PetState::Thinking))
+                .await;
+            match agent.run_quick(&call, emit).await {
+                Ok(result) => {
+                    let ack = quick_ack(&hit, &result);
+                    let _ = emit.send(AgentAction::Speak(ack)).await;
+                    let _ = emit.send(AgentAction::TurnFinished).await;
+                    return Ok(ReflexOutcome::Quick);
+                }
+                Err(err) => {
+                    log::info!(
+                        "quick action {} failed ({err}); falling back to the agent",
+                        call.name
+                    );
+                    let text = format!(
+                        "Quick action {} failed: {err}\n\nUser utterance: {text}",
+                        call.name
+                    );
+                    agent.run_utterance(&text, emit.clone()).await?;
+                    return Ok(ReflexOutcome::Agent);
+                }
+            }
+        }
+    }
+    agent.run_utterance(text, emit.clone()).await?;
+    Ok(ReflexOutcome::Agent)
+}
+
+/// Templated ack, specialised for `frontmost_app` (the answer is in the
+/// tool result).
+fn quick_ack(hit: &crate::intent::IntentHit, result: &crate::events::ToolResult) -> String {
+    if hit.tool == "frontmost_app" {
+        if let Some(name) = result.result.get("frontmost_app").and_then(|v| v.as_str()) {
+            return format!("You're in {name}.");
+        }
+    }
+    hit.ack.clone()
+}
+
 pub struct Runtime {
     audio_tx: Sender<AudioEvent>,
     audio_rx: Receiver<AudioEvent>,
@@ -396,7 +467,15 @@ impl Runtime {
         let cfg = config.read().await.clone();
         let agent = build_agent_async(&cfg, app.clone(), abort.clone()).await;
 
-        if let Err(e) = agent.run_utterance(text, action_tx.clone()).await {
+        if let Err(e) = run_turn(
+            &agent,
+            text,
+            action_tx,
+            cfg.reflex_rules_enabled,
+            abort,
+        )
+        .await
+        {
             log::error!("Agent error: {}", e);
             let _ = action_tx
                 .send(AgentAction::Speak(
@@ -462,6 +541,245 @@ mod tests {
 
     fn test_runtime() -> Runtime {
         Runtime::new(Arc::new(RwLock::new(XenonConfig::default())))
+    }
+
+    // ---- Tier 0 reflex (headless path) -------------------------------------
+
+    use crate::agent::Agent;
+    use crate::events::ToolCall as EventToolCall;
+    use crate::provider::{ChatRequest, ChatStream, Provider};
+    use crate::events::ToolResult as ExecResult;
+    use crate::tools::Tool;
+    use async_trait::async_trait;
+
+    /// Provider that panics if any completion is requested: proves the quick
+    /// path never reaches the LLM.
+    struct PanickingProvider;
+
+    #[async_trait]
+    impl Provider for PanickingProvider {
+        async fn chat_stream(&self, _req: ChatRequest) -> anyhow::Result<ChatStream> {
+            panic!("LLM provider must not be called on a Tier 0 hit");
+        }
+        async fn chat(&self, _req: ChatRequest) -> anyhow::Result<String> {
+            panic!("LLM provider must not be called on a Tier 0 hit");
+        }
+    }
+
+    /// Provider that answers in plain text and counts calls / captures the
+    /// last request (for the fall-back context assertion).
+    struct CountingProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        last_req: Arc<Mutex<Option<ChatRequest>>>,
+    }
+
+    #[async_trait]
+    impl Provider for CountingProvider {
+        async fn chat_stream(&self, req: ChatRequest) -> anyhow::Result<ChatStream> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            *self.last_req.lock().unwrap() = Some(req);
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                crate::provider::ChatChunk {
+                    content: "done".to_string(),
+                    tool_calls: vec![],
+                    finish_reason: Some("stop".to_string()),
+                    logprobs: vec![],
+                },
+            )])))
+        }
+        async fn chat(&self, _req: ChatRequest) -> anyhow::Result<String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok("done".to_string())
+        }
+    }
+
+    /// Mock `open` tool: records args, can be made to fail.
+    struct MockOpenTool {
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl Tool for MockOpenTool {
+        fn name(&self) -> &str {
+            "open"
+        }
+        fn description(&self) -> &str {
+            "Mock open"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ExecResult> {
+            self.seen.lock().unwrap().push(args);
+            if self.fail {
+                anyhow::bail!("mock open failed");
+            }
+            Ok(ExecResult {
+                call_id: "t".to_string(),
+                result: serde_json::json!({"opened": "x"}),
+                is_error: false,
+                error_message: None,
+                image: None,
+            })
+        }
+    }
+
+    fn test_agent(
+        provider: Arc<dyn Provider>,
+        tools: Vec<Box<dyn Tool>>,
+    ) -> Agent {
+        Agent::with_roles(
+            provider.clone(),
+            provider,
+            tools,
+            XenonConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+    }
+
+    async fn collect(rx: &Receiver<AgentAction>) -> Vec<AgentAction> {
+        let mut out = Vec::new();
+        while let Ok(a) = rx.try_recv() {
+            out.push(a);
+        }
+        out
+    }
+
+    /// Headless-path integration: a Tier 0 hit executes the mock tool and the
+    /// panicking provider is never called.
+    #[tokio::test]
+    async fn quick_hit_skips_the_llm() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let agent = test_agent(
+            Arc::new(PanickingProvider),
+            vec![Box::new(MockOpenTool {
+                seen: seen.clone(),
+                fail: false,
+            })],
+        );
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn(&agent, "open Safari", &tx, true, &abort).await.unwrap();
+
+        assert_eq!(outcome, ReflexOutcome::Quick);
+        let expected = vec![serde_json::json!({ "app_or_file_or_url": "Safari" })];
+        assert_eq!(seen.lock().unwrap().as_slice(), expected.as_slice());
+        let actions = collect(&rx).await;
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, AgentAction::ExecuteTool(EventToolCall { name, .. }) if name == "open")));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, AgentAction::Speak(s) if s == "Opening Safari.")));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, AgentAction::SetPetState(PetState::Thinking))));
+        assert!(actions.iter().any(|a| matches!(a, AgentAction::TurnFinished)));
+    }
+
+    /// A near-miss must reach the LLM (mock provider IS called).
+    #[tokio::test]
+    async fn quick_miss_calls_the_llm() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_req = Arc::new(Mutex::new(None));
+        let provider = Arc::new(CountingProvider {
+            calls: calls.clone(),
+            last_req: last_req.clone(),
+        });
+        let agent = test_agent(provider, vec![]);
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn(
+            &agent,
+            "open the email from Bob and reply",
+            &tx,
+            true,
+            &abort,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, ReflexOutcome::Agent);
+        assert_eq!(calls.load(Ordering::Relaxed), 2); // plan + turn
+        let _ = collect(&rx).await;
+    }
+
+    /// A failing quick tool falls back to the LLM with error context.
+    #[tokio::test]
+    async fn quick_tool_error_falls_back_to_the_llm() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_req = Arc::new(Mutex::new(None));
+        let provider = Arc::new(CountingProvider {
+            calls: calls.clone(),
+            last_req: last_req.clone(),
+        });
+        let agent = test_agent(
+            provider,
+            vec![Box::new(MockOpenTool {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                fail: true,
+            })],
+        );
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn(&agent, "open Safari", &tx, true, &abort).await.unwrap();
+
+        assert_eq!(outcome, ReflexOutcome::Agent);
+        assert_eq!(calls.load(Ordering::Relaxed), 2); // plan + turn
+        let req = last_req.lock().unwrap().clone().unwrap();
+        let user = req
+            .messages
+            .iter()
+            .find(|m| matches!(m.role, crate::provider::ChatRole::User))
+            .map(|m| match &m.content {
+                crate::provider::MessageContent::Text(t) => t.clone(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        assert!(user.contains("Quick action open failed: mock open failed"), "got: {user}");
+        let _ = collect(&rx).await;
+    }
+
+    /// "stop" aborts without touching the provider or the tool registry.
+    #[tokio::test]
+    async fn abort_hit_stops_the_turn() {
+        let agent = test_agent(Arc::new(PanickingProvider), vec![]);
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn(&agent, "stop", &tx, true, &abort).await.unwrap();
+
+        assert_eq!(outcome, ReflexOutcome::Aborted);
+        assert!(abort.load(Ordering::SeqCst));
+        let actions = collect(&rx).await;
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, AgentAction::Speak(s) if s == "Okay, stopping.")));
+        assert!(actions.iter().any(|a| matches!(a, AgentAction::TurnFinished)));
+    }
+
+    /// With the toggle off, even "open Safari" goes to the LLM.
+    #[tokio::test]
+    async fn disabled_toggle_skips_the_rules() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(CountingProvider {
+            calls: calls.clone(),
+            last_req: Arc::new(Mutex::new(None)),
+        });
+        let agent = test_agent(provider, vec![]);
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn(&agent, "open Safari", &tx, false, &abort).await.unwrap();
+
+        assert_eq!(outcome, ReflexOutcome::Agent);
+        assert_eq!(calls.load(Ordering::Relaxed), 2); // plan + turn
+        let _ = collect(&rx).await;
     }
 
     #[tokio::test]
