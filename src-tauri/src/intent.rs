@@ -124,6 +124,11 @@ pub fn match_intent(text: &str) -> Option<IntentHit> {
         return None;
     }
 
+    // --- check my email → mail_unread ----------------------------------------
+    if let Some(hit) = match_mail_check(&rest) {
+        return Some(hit);
+    }
+
     // --- open / launch / start X --------------------------------------------
     if fuzzy(&words[0], "open") || fuzzy(&words[0], "launch") || fuzzy(&words[0], "start") {
         let target = target_of(text, 1);
@@ -246,6 +251,34 @@ fn match_frontmost(rest: &str) -> Option<IntentHit> {
     })
 }
 
+/// "check my email" / "any new emails" / "read my mail" → `mail_unread`.
+/// Only runs when the whole utterance is that phrase; the tool itself checks
+/// whether Mail.app is available. Exact/near-exact only (§4.1).
+fn match_mail_check(rest: &str) -> Option<IntentHit> {
+    const PHRASES: &[&str] = &[
+        "check my email",
+        "check my emails",
+        "check my mail",
+        "check email",
+        "check mail",
+        "any new emails",
+        "any new email",
+        "any new mail",
+        "read my mail",
+        "read my email",
+        "read my emails",
+        "read my inbox",
+    ];
+    let hit = PHRASES
+        .iter()
+        .any(|p| *p == rest || (p.len() >= 10 && levenshtein(rest, p) <= 1));
+    hit.then(|| IntentHit {
+        tool: "mail_unread".to_string(),
+        args: json!({ "limit": 5 }),
+        ack: "Checking your email.".to_string(),
+    })
+}
+
 fn match_scroll(rest: &[String]) -> Option<IntentHit> {
     let direction = rest.first()?;
     if !matches!(direction.as_str(), "up" | "down" | "left" | "right") {
@@ -362,6 +395,11 @@ mod tests {
             ("please scroll down", "scroll", json!({"direction": "down", "amount": 3})),
             ("xenon what app is this", "frontmost_app", json!({})),
             ("Open Safari!", "open", json!({"app_or_file_or_url": "Safari"})),
+            ("check my email", "mail_unread", json!({"limit": 5})),
+            ("any new emails", "mail_unread", json!({"limit": 5})),
+            ("read my mail", "mail_unread", json!({"limit": 5})),
+            ("hey xenon check my email", "mail_unread", json!({"limit": 5})),
+            ("check my emails", "mail_unread", json!({"limit": 5})),
         ];
         for (text, tool, args) in cases {
             let h = hit(text);
@@ -392,6 +430,8 @@ mod tests {
             "start the presentation and email it to the team",
             "never say never",
             "can you open Safari and then read the article to me please",
+            "check my email and reply to bob",
+            "read my mail then open the attachment",
         ];
         for text in misses {
             assert!(match_intent(text).is_none(), "expected miss for {text:?}");

@@ -33,6 +33,8 @@ pub const REFLEX_SET: &[&str] = &[
     "list_windows",
     "remember",
     "done",
+    // Built-in Mail.app read-only check (spec §7: only `mail_unread`).
+    "mail_unread",
 ];
 
 /// Synthetic tool the model calls to hand the turn to the thinker.
@@ -611,6 +613,11 @@ mod tests {
         async fn execute(&self, _a: Value) -> anyhow::Result<ToolResult> {
             Ok(ToolResult { call_id: String::new(), result: json!({}), is_error: false, error_message: None, image: None })
         }
+    }
+
+    #[test]
+    fn reflex_set_contains_mail_unread() {
+        assert!(REFLEX_SET.contains(&"mail_unread"));
     }
 
     #[test]

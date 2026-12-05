@@ -1,0 +1,163 @@
+{
+  "//": "Curated MCP catalog (spec §8, issue #16). Every entry verified 2026-12-05 right now: package/endpoint exists, is NOT deprecated (npm `deprecated` field empty / PyPI JSON checked / GitHub archived flag false) and carries a permissive licence (MIT or MIT/Apache-2.0 transition); `deprecated:false` records that check. Xenon never installs runtimes; `runtime` names what the user needs (node → npx, uvx → uv, none → nothing). Secrets are stored in the Keychain, never in config.json.",
+  "verified": "2026-12-05",
+  "entries": [
+    {
+      "id": "filesystem",
+      "name": "Filesystem",
+      "description": "Read, write, move and search local files (scoped to ~/Documents).",
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "~/Documents"
+      ],
+      "url": "",
+      "env": [],
+      "runtime": "node",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
+      "licence": "MIT",
+      "deprecated": false,
+      "source": "npm @modelcontextprotocol/server-filesystem@2.4.2, MIT/Apache-2.0 transition, modified 2026-12-05, not deprecated"
+    },
+    {
+      "id": "fetch",
+      "name": "Fetch",
+      "description": "Fetch a URL and convert the page to readable markdown text.",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-server-fetch"
+      ],
+      "url": "",
+      "env": [],
+      "runtime": "uvx",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+      "licence": "MIT",
+      "deprecated": false,
+      "source": "PyPI mcp-server-fetch 2026.12.5, MIT, released 2026-12-05"
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "description": "Issues, pull requests, repos and code search through the GitHub API.",
+      "transport": "http",
+      "command": "",
+      "args": [],
+      "url": "https://api.githubcopilot.com/mcp/",
+      "env": [
+        {
+          "name": "Authorization",
+          "secret": true,
+          "help_url": "https://github.com/settings/tokens",
+          "header": true,
+          "value_prefix": "Bearer "
+        }
+      ],
+      "runtime": "none",
+      "homepage": "https://github.com/github/github-mcp-server",
+      "licence": "MIT",
+      "deprecated": false,
+      "source": "GitHub official github/github-mcp-server, MIT, pushed 2026-12-04, not archived; hosted Streamable HTTP https://api.githubcopilot.com/mcp/ (docs/remote-server.md), Bearer PAT"
+    },
+    {
+      "id": "google-workspace",
+      "name": "Google Workspace (Gmail, Calendar, Drive)",
+      "description": "Read and send Gmail, manage Calendar events and Drive files with your own Google OAuth client.",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "workspace-mcp",
+        "--tool-tier",
+        "core"
+      ],
+      "url": "",
+      "env": [
+        {
+          "name": "GOOGLE_OAUTH_CLIENT_ID",
+          "secret": true,
+          "help_url": "https://workspacemcp.com/quick-start"
+        },
+        {
+          "name": "GOOGLE_OAUTH_CLIENT_SECRET",
+          "secret": true,
+          "help_url": "https://workspacemcp.com/quick-start"
+        }
+      ],
+      "runtime": "uvx",
+      "homepage": "https://github.com/taylorwilsdon/google_workspace_mcp",
+      "licence": "MIT",
+      "deprecated": false,
+      "source": "PyPI workspace-mcp 2.8.0, MIT (pyproject), released 2026-11-29; github.com/taylorwilsdon/google_workspace_mcp not archived, pushed 2026-12-03"
+    },
+    {
+      "id": "brave-search",
+      "name": "Brave Search",
+      "description": "Web and local search through the Brave Search API.",
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@brave/brave-search-mcp-server",
+        "--transport",
+        "stdio"
+      ],
+      "url": "",
+      "env": [
+        {
+          "name": "BRAVE_API_KEY",
+          "secret": true,
+          "help_url": "https://api-dashboard.search.brave.com/app/keys"
+        }
+      ],
+      "runtime": "node",
+      "homepage": "https://github.com/brave/brave-search-mcp-server",
+      "licence": "MIT",
+      "deprecated": false,
+      "source": "npm @brave/brave-search-mcp-server 0.6.2, MIT, modified 2026-11-30, not deprecated; official Brave package"
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "description": "Search, read and write Notion pages and databases.",
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@notionhq/notion-mcp-server"
+      ],
+      "url": "",
+      "env": [
+        {
+          "name": "NOTION_TOKEN",
+          "secret": true,
+          "help_url": "https://www.notion.so/my-integrations"
+        }
+      ],
+      "runtime": "node",
+      "homepage": "https://github.com/makenotion/notion-mcp-server",
+      "licence": "MIT",
+      "deprecated": false,
+      "source": "npm @notionhq/notion-mcp-server 2.6.1, MIT, modified 2026-12-04, not deprecated; official Notion package"
+    },
+    {
+      "id": "memory",
+      "name": "Memory",
+      "description": "Persistent knowledge graph: remember entities, relations and notes across sessions.",
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory"
+      ],
+      "url": "",
+      "env": [],
+      "runtime": "node",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
+      "licence": "MIT",
+      "deprecated": false,
+      "source": "npm @modelcontextprotocol/server-memory 2.2.3, MIT/Apache-2.0 transition, modified 2026-12-05, not deprecated"
+    }
+  ]
+}

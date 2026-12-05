@@ -590,6 +590,10 @@ pub struct XenonConfig {
     /// Built-in web tools (web_search / web_extract / web_research / …).
     #[serde(default = "default_true")]
     pub web_tools_enabled: bool,
+    /// Built-in Mail.app tools (mail_unread / mail_search / mail_read /
+    /// mail_send; sends always confirm; spec §7).
+    #[serde(default = "default_true")]
+    pub mail_tools_enabled: bool,
     /// Optional SearXNG base URL used before the public fallbacks.
     #[serde(default)]
     pub searxng_url: String,
@@ -739,6 +743,7 @@ impl Default for XenonConfig {
             mcp_start_at_launch: false,
             max_mcp_tools: default_max_mcp_tools(),
             web_tools_enabled: true,
+            mail_tools_enabled: true,
             searxng_url: String::new(),
             brave_key_set: false,
             tavily_key_set: false,
