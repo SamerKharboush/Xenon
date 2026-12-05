@@ -2,7 +2,7 @@
 # Reflex bench harness (issue #9, spec §5/§6).
 #
 # Runs scripts/stress/reflex-bench.sh: downloads the reflex models (sha256
-# verified against src-tauri/assets/reflex-models.json) into
+# verified against src-tauri/assets/pack-manifest.json) into
 # scripts/stress/out/models/, then drives src-tauri/examples/reflex_bench.rs
 # (which starts the engine pack sidecar in a temp dir and runs 30 fixed
 # utterances through the real Tier 0 + Tier 1 code). Output lands in
@@ -24,7 +24,7 @@ SRC="$ROOT/src-tauri"
 OUT="$ROOT/scripts/stress/out"
 MODELS="$OUT/models"
 REFLEX_OUT="$OUT/reflex"
-MANIFEST="$SRC/assets/reflex-models.json"
+MANIFEST="$SRC/assets/pack-manifest.json"
 
 mkdir -p "$MODELS" "$REFLEX_OUT"
 

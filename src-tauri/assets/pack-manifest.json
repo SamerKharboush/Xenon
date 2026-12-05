@@ -1,0 +1,132 @@
+{
+  "//": "Local pack manifest v2 (docs/specs/local-pack.md §3). Single source of truth: engine + every downloadable component. engine::manifest() derives its model list from the kind=reflex components below. sha256/size for voice files cross-checked against the Hugging Face LFS oids; the Kokoro tarball was hashed from the GitHub release asset.",
+  "schema": 2,
+  "serial": 1,
+  "issued": "2026-12-05",
+  "engine": {
+    "tag": "b12977",
+    "min_tag": "b11960",
+    "licence": "MIT",
+    "licence_url": "https://github.com/ggml-org/llama.cpp/blob/master/LICENSE",
+    "assets": {
+      "arm64": {
+        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977/xenon-engine-b12977-arm64.tar.gz",
+        "sha256": "1b413e0f5e05c919392cc197940e6837e6108b429e1e5b375b2eef1f5bdb0f89"
+      },
+      "x86_64": {
+        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977/xenon-engine-b12977-x86_64.tar.gz",
+        "sha256": "2db9a0cf9b700f148906142ec43b3bb927421e89daa129ec47dcb772c4daa5c0"
+      }
+    }
+  },
+  "gate_required_profiles": ["x86-avx"],
+  "components": [
+    {
+      "id": "vad-silero-v6.2.0",
+      "kind": "vad",
+      "name": "Voice activity (Silero v6.2.0)",
+      "file": "ggml-silero-v6.2.0.bin",
+      "url": "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
+      "sha256": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+      "size": 885098,
+      "licence": "MIT",
+      "licence_url": "https://huggingface.co/ggml-org/whisper-vad/blob/main/LICENSE"
+    },
+    {
+      "id": "wake-whisper-tiny-en",
+      "kind": "wake",
+      "name": "Wake word (whisper tiny.en)",
+      "file": "ggml-tiny.en.bin",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin",
+      "sha256": "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+      "size": 77704715,
+      "licence": "MIT",
+      "licence_url": "https://huggingface.co/ggerganov/whisper.cpp/blob/main/LICENSE"
+    },
+    {
+      "id": "stt-whisper-base-en",
+      "kind": "stt",
+      "name": "Speech-to-text (whisper base.en)",
+      "file": "ggml-base.en.bin",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
+      "sha256": "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+      "size": 147964211,
+      "licence": "MIT",
+      "licence_url": "https://huggingface.co/ggerganov/whisper.cpp/blob/main/LICENSE"
+    },
+    {
+      "id": "tts-kokoro-multi-v1_0",
+      "kind": "tts",
+      "name": "Neural voice (Kokoro multi-lang v1.0)",
+      "file": "kokoro-multi-lang-v1_0.tar.bz2",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2",
+      "sha256": "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4",
+      "size": 349886476,
+      "licence": "Apache-2.0",
+      "licence_url": "https://github.com/k2-fsa/sherpa-onnx/blob/master/LICENSE",
+      "archive": "tar.bz2",
+      "dir": "kokoro-multi-lang-v1_0"
+    },
+    {
+      "id": "reflex-lfm3-1.7b",
+      "kind": "reflex",
+      "name": "LFM3-1.7B",
+      "model_id": "lfm3-1.7b",
+      "file": "LFM3-1.7B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf",
+      "sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
+      "size": 1099627808,
+      "licence": "LFM Open License v1.0",
+      "licence_url": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/main/README.md",
+      "requires_accept": true,
+      "default": true
+    },
+    {
+      "id": "reflex-qwen3-0.6b",
+      "kind": "reflex",
+      "name": "Qwen3-0.6B",
+      "model_id": "qwen3-0.6b",
+      "file": "Qwen3-0.6B-Q8_0.gguf",
+      "url": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
+      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+      "size": 639446688,
+      "licence": "Apache-2.0",
+      "licence_url": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/LICENSE"
+    },
+    {
+      "id": "reflex-qwen3-1.7b",
+      "kind": "reflex",
+      "name": "Qwen3-1.7B",
+      "model_id": "qwen3-1.7b",
+      "file": "Qwen3-1.7B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+      "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+      "size": 1107409472,
+      "licence": "Apache-2.0",
+      "licence_url": "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/blob/main/LICENSE"
+    }
+  ],
+  "tiers": {
+    "lite": {
+      "components": ["vad-silero-v6.2.0", "wake-whisper-tiny-en", "stt-whisper-base-en", "tts-kokoro-multi-v1_0"],
+      "note": "voice only; agent uses your provider"
+    },
+    "standard": {
+      "components": ["vad-silero-v6.2.0", "wake-whisper-tiny-en", "stt-whisper-base-en", "tts-kokoro-multi-v1_0", "engine", "reflex-qwen3-0.6b"],
+      "note": "voice + fast local brain (Qwen3-0.6B)"
+    },
+    "full": {
+      "components": ["vad-silero-v6.2.0", "wake-whisper-tiny-en", "stt-whisper-base-en", "tts-kokoro-multi-v1_0", "engine", "reflex-lfm3-1.7b"],
+      "note": "voice + fast local brain (LFM3-1.7B)"
+    }
+  },
+  "recommend": [
+    { "if": { "ram_gb_max": 4 }, "tier": "lite" },
+    { "if": { "free_disk_gb_max": 3 }, "tier": "lite" },
+    { "if": { "arch": "arm64", "ram_gb_min": 8 }, "tier": "full" },
+    { "if": { "profile": "x86-avx" }, "tier": "full", "reflex": "lfm3-1.7b" },
+    { "if": { "profile": "x86-avx2", "ram_gb_min": 8 }, "tier": "full", "reflex": "lfm3-1.7b" },
+    { "if": { "arch": "arm64" }, "tier": "standard" },
+    { "tier": "standard" }
+  ]
+}

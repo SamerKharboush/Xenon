@@ -33,6 +33,8 @@ pub struct ToolContext {
     pub browser_eval: bool,
     /// Built-in web tools configuration. `None` (tests) registers none.
     pub web: Option<crate::webtools::WebConfig>,
+    /// Built-in Mail.app tools (spec §7). Off → no mail tools registered.
+    pub mail: bool,
 }
 
 impl ToolContext {
@@ -1071,6 +1073,15 @@ pub fn create_default_tools(ctx: ToolContext) -> Vec<Box<dyn Tool>> {
         )));
     }
 
+    // Built-in Mail.app tools (spec §7): read-only by default; `mail_send`
+    // is risky and confirms every send.
+    if ctx.mail {
+        tools.push(Box::new(crate::mail::MailUnreadTool { ctx: ctx.clone() }));
+        tools.push(Box::new(crate::mail::MailSearchTool { ctx: ctx.clone() }));
+        tools.push(Box::new(crate::mail::MailReadTool { ctx: ctx.clone() }));
+        tools.push(Box::new(crate::mail::MailSendTool { ctx: ctx.clone() }));
+    }
+
     tools
 }
 
@@ -1100,6 +1111,7 @@ mod tests {
             allow_scripts: false,
             browser_eval: false,
             web: None,
+            mail: false,
         }
     }
 
@@ -1156,6 +1168,22 @@ mod tests {
             assert!(!t.description().is_empty());
             assert!(t.schema().is_object());
         }
+    }
+
+    #[test]
+    fn test_mail_tools_registered_by_default_and_toggle() {
+        let mut c = ctx();
+        c.mail = true;
+        let tools = create_default_tools(c);
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        for expected in ["mail_unread", "mail_search", "mail_read", "mail_send"] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+        let mut c = ctx();
+        c.mail = false;
+        let tools = create_default_tools(c);
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(!names.contains(&"mail_unread"));
     }
 
     #[test]

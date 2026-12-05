@@ -31,7 +31,24 @@ fn confirm(code: &str) -> Result<bool> {
          return button returned of r",
         code = escaped.trim_matches('"'),
     );
-    let out = run_program("osascript", &["-e", &script])?;
+    confirm_dialog_script(&script)
+}
+
+/// Ask the user to approve a free-form action in a native dialog (`Run`
+/// button; `Cancel` → `Ok(false)`). Used by `mail_send`. Never auto-confirmed.
+pub fn confirm_dialog(message: &str) -> Result<bool> {
+    let escaped = serde_json::to_string(message)?;
+    let script = format!(
+        "set r to display dialog \"{msg}\" buttons {{\"Cancel\", \"Run\"}} \
+         default button \"Cancel\" with title \"Xenon: confirm?\" with icon caution\n\
+         return button returned of r",
+        msg = escaped.trim_matches('"'),
+    );
+    confirm_dialog_script(&script)
+}
+
+fn confirm_dialog_script(script: &str) -> Result<bool> {
+    let out = run_program("osascript", &["-e", script])?;
     if !out.0 {
         return Err(anyhow!("confirmation dialog failed: {}", out.1.trim()));
     }
@@ -153,6 +170,7 @@ mod tests {
             allow_scripts: false,
             browser_eval: false,
             web: None,
+            mail: false,
         }
     }
 

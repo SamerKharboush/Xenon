@@ -139,7 +139,7 @@ pub struct Manifest {
     pub models: Vec<ModelEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineManifest {
     pub tag: String,
     /// Minimum llama.cpp build with LFM3 support (informational).
@@ -149,7 +149,7 @@ pub struct EngineManifest {
     pub assets: std::collections::BTreeMap<String, AssetEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetEntry {
     pub url: String,
     pub sha256: String,
@@ -175,8 +175,19 @@ pub struct ModelEntry {
 }
 
 pub fn manifest() -> Manifest {
-    serde_json::from_str(include_str!("../assets/reflex-models.json"))
-        .expect("reflex-models.json must parse")
+    // Single source of truth: pack-manifest.json (schema 2). The legacy
+    // reflex-models.json asset has been removed; nothing reads it.
+    let pack = crate::pack::bundled_manifest();
+    Manifest {
+        engine: pack.engine.clone(),
+        gate_required_profiles: pack.gate_required_profiles.clone(),
+        models: pack
+            .components
+            .iter()
+            .filter(|c| c.kind == crate::pack::Kind::Reflex)
+            .map(crate::pack::Component::to_model_entry)
+            .collect(),
+    }
 }
 
 /// Resolve the model for the current CPU profile: config `reflex_model` when
@@ -242,7 +253,7 @@ pub fn installed_engine() -> Option<String> {
 }
 
 /// Locate `bin/llama-server` inside an extracted pack dir.
-fn find_bin(engine_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_bin(engine_dir: &Path) -> Option<PathBuf> {
     let direct = engine_dir.join("bin").join("llama-server");
     if direct.exists() {
         return Some(direct);
@@ -902,7 +913,16 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn verify_sha(path: &Path, expected: &str) -> Result<()> {
+pub(crate) fn verify_sha(path: &Path, expected: &str) -> Result<()> {
+    let got = sha256_hex_of(path)?;
+    if got != expected {
+        bail!("sha256 mismatch: expected {expected}, got {got}");
+    }
+    Ok(())
+}
+
+/// SHA-256 hex of a file (streaming).
+pub fn sha256_hex_of(path: &Path) -> Result<String> {
     use sha2::Digest;
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
@@ -915,11 +935,7 @@ fn verify_sha(path: &Path, expected: &str) -> Result<()> {
         }
         hasher.update(&buf[..n]);
     }
-    let got = format!("{:x}", hasher.finalize());
-    if got != expected {
-        bail!("sha256 mismatch: expected {expected}, got {got}");
-    }
-    Ok(())
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Resumable download (`.part` + `Range`), SHA-256 verified; the `.part` is
@@ -929,6 +945,19 @@ pub(crate) async fn download_verified(
     dest: &Path,
     expected: Option<&str>,
     progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<()> {
+    download_verified_cancellable(url, dest, expected, progress, &|| false).await
+}
+
+/// Cancellable variant. `cancel` polled per chunk; on cancellation the
+/// `.part` is KEPT (so the next call resumes with `Range`) and the error
+/// string is [`crate::pack::CANCELLED`].
+pub(crate) async fn download_verified_cancellable(
+    url: &str,
+    dest: &Path,
+    expected: Option<&str>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<()> {
     use futures_util::StreamExt;
     use std::io::{Seek, SeekFrom, Write};
@@ -943,12 +972,19 @@ pub(crate) async fn download_verified(
         .read(true)
         .write(true)
         .open(&part)?;
-    let mut written: u64 = 0;
+    // Resume from an existing `.part` (previous interrupted / cancelled run).
+    let mut written: u64 = file.metadata().map(|m| m.len()).unwrap_or(0);
+    file.seek(SeekFrom::End(0))?;
     let mut total: u64 = 0;
     let mut attempt: u32 = 0;
+    let cancelled_msg = crate::pack::CANCELLED.to_string();
 
     let result = async {
         loop {
+            if cancel() {
+                file.flush()?;
+                bail!("{cancelled_msg}");
+            }
             let client = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .build()?;
@@ -961,7 +997,7 @@ pub(crate) async fn download_verified(
                 Err(e) => {
                     if attempt < 3 {
                         attempt += 1;
-                        log::warn!("reflex download attempt {attempt} failed: {e}; resuming");
+                        log::warn!("download attempt {attempt} failed: {e}; resuming");
                         continue;
                     }
                     bail!("download failed: {e}");
@@ -989,8 +1025,13 @@ pub(crate) async fn download_verified(
             }
 
             let mut failed: Option<String> = None;
+            let mut was_cancelled = false;
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
+                if cancel() {
+                    was_cancelled = true;
+                    break;
+                }
                 let chunk = match chunk {
                     Ok(c) => c,
                     Err(e) => {
@@ -1005,11 +1046,15 @@ pub(crate) async fn download_verified(
                 written += chunk.len() as u64;
                 progress(written, total);
             }
+            if was_cancelled {
+                file.flush()?;
+                bail!("{cancelled_msg}");
+            }
             if let Some(e) = failed {
                 if attempt < 3 {
                     attempt += 1;
                     file.flush()?;
-                    log::warn!("reflex download attempt {attempt} failed: {e}; resuming at {written}");
+                    log::warn!("download attempt {attempt} failed: {e}; resuming at {written}");
                     continue;
                 }
                 bail!("{e}");
@@ -1022,7 +1067,11 @@ pub(crate) async fn download_verified(
     .await;
 
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&part);
+        // Keep the `.part` on cancellation so the next run resumes; remove it
+        // on any other failure.
+        if e.to_string() != cancelled_msg {
+            let _ = std::fs::remove_file(&part);
+        }
         return Err(e);
     }
     if let Some(exp) = expected {
@@ -1041,14 +1090,40 @@ pub(crate) async fn download_verified(
 pub(crate) fn extract_tar_gz(pack: &Path, dest_root: &Path) -> Result<()> {
     let f = std::fs::File::open(pack)?;
     let gz = flate2::read::GzDecoder::new(f);
-    let mut ar = tar::Archive::new(gz);
+    extract_tar(gz, dest_root)
+}
+
+/// Extract a `.tar.bz2` pack, rejecting absolute / `..` entries.
+pub(crate) fn extract_tar_bz2(pack: &Path, dest_root: &Path) -> Result<()> {
+    let f = std::fs::File::open(pack)?;
+    let bz = bzip2::read::BzDecoder::new(f);
+    extract_tar(bz, dest_root)
+}
+
+fn extract_tar<R: std::io::Read>(reader: R, dest_root: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest_root)?;
+    let mut ar = tar::Archive::new(reader);
     for entry in ar.entries()? {
         let mut e = entry?;
         let p = e.path()?.into_owned();
         if p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
             bail!("refusing path traversal in pack: {}", p.display());
         }
-        e.unpack_in(dest_root)?;
+        // reject links that escape dest_root
+        if e.header().entry_type().is_symlink() || e.header().entry_type().is_hard_link() {
+            if let Some(link) = e.link_name()? {
+                if link.is_absolute()
+                    || link.components().any(|c| matches!(c, Component::ParentDir))
+                {
+                    bail!("refusing link escaping dest in pack: {}", p.display());
+                }
+            }
+        }
+        match e.unpack_in(dest_root) {
+            Ok(true) => {}
+            Ok(false) => bail!("refusing entry outside dest in pack: {}", p.display()),
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -1060,7 +1135,7 @@ fn strip_quarantine(dir: &Path) {
         .status();
 }
 
-fn make_executable(bin: &Path) {
+pub(crate) fn make_executable(bin: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(bin) {
         let mut perm = meta.permissions();

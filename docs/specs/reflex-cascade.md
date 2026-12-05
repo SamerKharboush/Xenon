@@ -62,7 +62,7 @@ Pure `fn match_intent(text: &str, cfg) -> Option<ToolCall>`; fuzzy matching like
 ### 4.2 Engine manager (`src-tauri/src/engine.rs`)
 - **CPU profile** at startup: `arm64` → `apple`; `x86_64` + AVX2 → `x86-avx2`; `x86_64` without AVX2 → `x86-avx` (Ivy Bridge). Exposed in `xenon --permissions`-style `xenon --engine-info`.
 - **Engine pack**: our own llama.cpp build, published as assets on Xenon's GitHub release (`xenon-engine-<llama-build>-<arch>.tar.gz` + `.sha256`). arm64: Metal on. x86_64: `GGML_NATIVE=OFF GGML_BACKEND_DL=ON GGML_CPU_ALL_VARIANTS=ON` (runtime dispatch incl. `ivybridge`), Metal **off** (AMD Metal produces garbage upstream; measured 3.6 vs 56.6 tok/s). Must be ≥ b11960 (LFM3 support). Installed to `~/Library/Application Support/xenon/engines/<build>/`, SHA-256 verified, quarantine stripped, ad-hoc signed by CI.
-- **Model pack**: GGUF from the vendor's Hugging Face repo, pinned URL + SHA-256 in a manifest (`src-tauri/assets/reflex-models.json`), into `…/xenon/models/reflex/`. Resumable download with progress, like the updater.
+- **Model pack**: GGUF from the vendor's Hugging Face repo, pinned URL + SHA-256 in a manifest (`src-tauri/assets/pack-manifest.json`, kind=reflex components), into `…/xenon/models/reflex/`. Resumable download with progress, like the updater.
 - **Supervisor**: spawn `llama-server -m <gguf> -c 4096 --host 127.0.0.1 --port <free> --jinja --cache-prompt` (+ `--device none -t <physical cores>` on x86_64); health-check `/health`; restart with backoff; kill on quit; never touch other llama-servers (8080/18140). After start, send one warm-up request with the exact reflex prefix.
 - Registered as a hidden provider profile `reflex-local` so all calls go through `OpenAICompatProvider` (ADR-0003).
 
