@@ -70,6 +70,73 @@
         .btn-primary:hover { background: #ff5a85; }
         .btn-secondary { background: rgba(255,255,255,0.8); color: #3a2b34; border: 1px solid #e7d1da; }
         .btn-secondary:hover { background: rgba(255,255,255,1); }
+
+        /* ---- Local pack card (spec §5) ---- */
+        .pack-card { display: block; }
+        .pack-device {
+            margin-top: 10px;
+            padding: 8px 12px;
+            background: rgba(255, 245, 250, 0.9);
+            border: 1px solid rgba(255, 170, 190, 0.4);
+            border-radius: 8px;
+            font-size: 12.5px;
+            color: #6a5a6a;
+            line-height: 1.5;
+            word-break: break-word;
+        }
+        .pack-tiers { display: flex; gap: 8px; margin: 12px 0 8px; flex-wrap: wrap; }
+        .pack-tier {
+            flex: 1;
+            min-width: 96px;
+            padding: 8px 10px;
+            border: 1px solid #e7d1da;
+            border-radius: 10px;
+            background: #fff;
+            cursor: pointer;
+            font-size: 13px;
+            color: #3a2b34;
+        }
+        .pack-tier input { vertical-align: middle; margin-right: 6px; }
+        .pack-tier:has(input:checked) { border-color: #ff8aa6; background: rgba(255, 240, 245, 0.95); }
+        .pack-tier-size { font-size: 12px; color: #9a8a9a; margin-left: 4px; }
+        .pack-tier-note { display: block; font-size: 11px; color: #9a8a9a; margin-top: 3px; }
+        .pack-tier-rec { display: inline-block; font-size: 10px; font-weight: 700; color: #c2416b; margin-left: 6px; text-transform: uppercase; letter-spacing: 0.04em; }
+        .pack-custom { margin: 6px 0 10px; }
+        .pack-comp {
+            display: grid;
+            grid-template-columns: 1fr auto;
+            gap: 2px 8px;
+            padding: 6px 8px;
+            border-bottom: 1px solid rgba(231, 209, 218, 0.6);
+            font-size: 12.5px;
+        }
+        .pack-comp:last-child { border-bottom: none; }
+        .pack-comp .pack-comp-name { color: #3a2b34; }
+        .pack-comp .pack-comp-size { color: #9a8a9a; text-align: right; white-space: nowrap; }
+        .pack-comp input[type="checkbox"] { margin-right: 6px; vertical-align: middle; }
+        .pack-total { font-size: 13px; font-weight: 600; margin: 8px 0 6px; }
+        .pack-licences { display: grid; gap: 6px; margin-bottom: 8px; }
+        .pack-licence { font-size: 12px; color: #6a5a6a; line-height: 1.5; }
+        .pack-licence input { margin-right: 6px; vertical-align: middle; }
+        .pack-licence a { color: #ff7aa1; }
+        .pack-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 8px; }
+        .pack-eta { font-size: 12px; color: #9a8a9a; }
+        .pack-rows { display: grid; gap: 4px; }
+        .pack-row {
+            display: grid;
+            grid-template-columns: 16px 1fr auto;
+            gap: 6px;
+            align-items: center;
+            font-size: 12.5px;
+            padding: 4px 6px;
+            border-radius: 6px;
+            background: rgba(255, 255, 255, 0.6);
+        }
+        .pack-row .pack-row-mark { text-align: center; }
+        .pack-row .pack-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .pack-row .pack-row-bar { color: #ff8aa6; letter-spacing: -1px; font-size: 11px; }
+        .pack-row.is-done { color: #2a7a2a; background: rgba(120, 200, 120, 0.15); }
+        .pack-row.is-error { color: #a02020; background: rgba(255, 120, 120, 0.15); }
     </style>
 </head>
 <body>
@@ -120,20 +187,67 @@
             </div>
         </div>
 
-        <div class="permission-card" id="reflex-card">
-            <div class="icon">⚡</div>
+        <div class="permission-card pack-card" id="pack-card">
+            <div class="icon">🎁</div>
             <div class="permission-body">
-                <div class="permission-title">Fast local brain <span style="font-size:12px;color:#9a8a9a;">(optional)</span></div>
-                <div class="permission-desc">Download a small on-device model that handles simple commands instantly, with no network. Skip any time; you can enable it later in Settings.</div>
-                <div class="permission-desc" id="reflex-onb-info" style="margin-top:6px;"></div>
-                <div class="permission-desc" id="reflex-onb-model" style="margin-top:4px;"></div>
-                <div class="checkbox-field" style="margin-top:8px;">
-                    <input type="checkbox" id="reflex-onb-accept">
-                    <label for="reflex-onb-accept">I accept this model's licence</label>
+                <div class="permission-title">Make Xenon fully local</div>
+                <div class="permission-desc">Download a local pack: inference engine, fast local brain, speech-to-text, voice activity, wake word and neural voice. Everything runs on this Mac, offline. Skip any time; you can finish later in Settings → Local pack.</div>
+                <div class="pack-device" id="pack-device-line"></div>
+
+                <div class="pack-tiers" role="radiogroup" aria-label="Pack tier">
+                    <label class="pack-tier" id="pack-tier-lite">
+                        <input type="radio" name="pack-tier" value="lite"> <span>Lite</span>
+                        <span class="pack-tier-size" id="pack-tier-lite-size"></span>
+                        <span class="pack-tier-note" id="pack-tier-lite-note"></span>
+                    </label>
+                    <label class="pack-tier" id="pack-tier-standard">
+                        <input type="radio" name="pack-tier" value="standard"> <span>Standard</span>
+                        <span class="pack-tier-size" id="pack-tier-standard-size"></span>
+                        <span class="pack-tier-note" id="pack-tier-standard-note"></span>
+                    </label>
+                    <label class="pack-tier" id="pack-tier-full">
+                        <input type="radio" name="pack-tier" value="full"> <span>Full</span>
+                        <span class="pack-tier-size" id="pack-tier-full-size"></span>
+                        <span class="pack-tier-note" id="pack-tier-full-note"></span>
+                    </label>
+                    <label class="pack-tier" id="pack-tier-custom">
+                        <input type="radio" name="pack-tier" value="custom"> <span>Custom…</span>
+                        <span class="pack-tier-note">pick components</span>
+                    </label>
                 </div>
-                <span id="reflex-onb-progress" class="permission-desc"></span><br>
-                <button class="open-settings-btn" id="reflex-onb-download" onclick="reflexOnboardDownload()">Download</button>
-                <button class="open-settings-btn" onclick="reflexOnboardSkip()">Skip</button>
+
+                <div class="pack-custom" id="pack-custom-list" hidden></div>
+
+                <div class="pack-total" id="pack-total"></div>
+                <div class="pack-licences" id="pack-licences"></div>
+
+                <div class="pack-actions">
+                    <button class="btn btn-primary" id="pack-download-all">Download all</button>
+                    <button class="btn btn-secondary" id="pack-cancel" style="display:none;">Cancel</button>
+                    <span class="pack-eta" id="pack-eta"></span>
+                </div>
+                <div class="pack-rows" id="pack-rows"></div>
+                <div class="permission-desc" id="pack-status"></div>
+            </div>
+        </div>
+
+        <div class="permission-card" id="connect-big-model-card">
+            <div class="icon">🧠</div>
+            <div class="permission-body">
+                <div class="permission-title">Connect a big model <span style="font-size:12px;color:#9a8a9a;">(optional)</span></div>
+                <div class="permission-desc">Big or complex tasks go to a provider you connect — a local model or an online API. The fast local brain handles the rest.</div>
+                <div class="permission-desc" id="detect-local-result" style="margin-top:6px;"></div>
+                <button class="open-settings-btn" onclick="connectBigModel()">Connect…</button>
+                <button class="open-settings-btn" onclick="detectLocalProviders()">Detect local models</button>
+            </div>
+        </div>
+
+        <div class="permission-card">
+            <div class="icon">🧩</div>
+            <div class="permission-body">
+                <div class="permission-title">Add plugins <span style="font-size:12px;color:#9a8a9a;">(optional)</span></div>
+                <div class="permission-desc">One-click MCP servers from a curated catalog. <strong>Mail is built in</strong> (read your inbox, search, read, send with confirmation).</div>
+                <button class="open-settings-btn" onclick="openPlugins()">Open Plugins…</button>
             </div>
         </div>
 
@@ -177,10 +291,7 @@
                 setStatus('status-microphone', perms.microphone, '✓ Granted', '✗ {state}');
 
                 allGranted = perms.accessibility.granted && perms.screenRecording.granted && perms.microphone.granted;
-                if (allGranted) {
-                    document.getElementById('done-btn').textContent = 'All set ✓';
-                    setTimeout(closeOnboarding, 1200);
-                }
+                maybeAutoClose();
             } catch (e) {
                 console.error('get_permissions failed:', e);
             }
@@ -212,49 +323,351 @@
             checkPermissions();
         }
 
-        // ---- Fast local brain (optional, spec §4.5) ---------------------------
+        // ---- Local pack (spec §5) --------------------------------------------
 
-        let onbModel = null;
+        const PACK = { info: null, selected: new Set(), tier: null, running: false, timer: null };
 
-        async function loadOnboardReflex() {
+        async function loadPack() {
             try {
-                const man = await invoke('reflex_manifest');
-                const cpu = document.getElementById('reflex-onb-info');
-                if (cpu) cpu.textContent = `CPU profile: ${man.cpuProfile || 'auto'}`;
-                onbModel = (man.models || []).find((m) => m.default) || (man.models || [])[0];
-                const mEl = document.getElementById('reflex-onb-model');
-                if (mEl && onbModel) {
-                    const mb = (onbModel.size / (1024 * 1024)).toFixed(0);
-                    mEl.textContent = `${onbModel.name} (~${mb} MB) · ${onbModel.licence}`;
-                }
-                const dl = document.getElementById('reflex-onb-download');
-                if (dl && onbModel && onbModel.installed) { dl.textContent = 'Installed ✓'; dl.disabled = true; }
-            } catch (e) { /* manifest not ready */ }
-        }
-
-        async function reflexOnboardDownload() {
-            if (!onbModel) return;
-            if (onbModel.requiresAccept && !document.getElementById('reflex-onb-accept').checked) {
-                alert('Please accept the licence first.');
+                PACK.info = await invoke('pack_manifest');
+            } catch (e) {
+                const st = document.getElementById('pack-status');
+                if (st) st.textContent = 'Could not read the pack manifest: ' + e;
                 return;
             }
-            const dl = document.getElementById('reflex-onb-download');
-            if (dl) { dl.disabled = true; dl.textContent = 'Downloading…'; }
-            try {
-                await invoke('reflex_install', { modelId: onbModel.id, acceptLicence: true });
-                await markReflexOnboardDone(true);
-                const el = document.getElementById('reflex-onb-progress');
-                if (el) el.textContent = 'Ready.';
-            } catch (e) {
-                const el = document.getElementById('reflex-onb-progress');
-                if (el) el.textContent = 'Download failed: ' + e;
-                if (dl) { dl.disabled = false; dl.textContent = 'Download'; }
+            renderPack();
+            if (PACK.info.installing) { PACK.running = true; renderPackActions(); }
+        }
+
+        function renderPack() {
+            const info = PACK.info;
+            if (!info) return;
+            const dev = info.device || {};
+            const bits = [];
+            if (dev.model) bits.push(dev.model);
+            if (dev.cpu_brand) bits.push(dev.cpu_brand);
+            const cores = dev.physical_cores ? `${dev.physical_cores} cores` : '';
+            const prof = dev.cpu_profile ? dev.cpu_profile.replace('x86-', '').toUpperCase() : '';
+            if (cores) bits.push(prof ? `${cores} (${prof})` : cores);
+            if (dev.ram_gb) bits.push(`${dev.ram_gb} GB RAM`);
+            if ((dev.gpus || []).length) bits.push(dev.gpus.join(', '));
+            if (dev.free_disk_gb) bits.push(`${dev.free_disk_gb} GB free`);
+            const line = document.getElementById('pack-device-line');
+            if (line) line.textContent = bits.length ? 'Your Mac: ' + bits.join(' · ') : '';
+
+            // Tiers: lite / standard / full from the manifest (fallbacks if absent).
+            for (const name of ['lite', 'standard', 'full']) {
+                const tier = (info.tiers || {})[name];
+                const sizeEl = document.getElementById('pack-tier-' + name + '-size');
+                const noteEl = document.getElementById('pack-tier-' + name + '-note');
+                if (sizeEl) sizeEl.textContent = tier ? '~' + fmtSize(tierSize(info, tier.components)) : '';
+                if (noteEl) noteEl.textContent = tier && tier.note ? tier.note : '';
+                const label = document.getElementById('pack-tier-' + name);
+                if (label && !tier) label.style.display = 'none';
+            }
+            if (!PACK.tier) PACK.tier = info.recommended_tier || 'lite';
+            if (PACK.tier !== 'custom' && !(PACK.tier in (info.tiers || {}))) PACK.tier = 'lite';
+            for (const name of ['lite', 'standard', 'full']) {
+                const label = document.getElementById('pack-tier-' + name);
+                if (!label) continue;
+                let rec = label.querySelector('.pack-tier-rec');
+                if (name === info.recommended_tier) {
+                    if (!rec) {
+                        rec = document.createElement('span');
+                        rec.className = 'pack-tier-rec';
+                        rec.textContent = 'Recommended';
+                        label.appendChild(rec);
+                    }
+                } else if (rec) rec.remove();
+            }
+            if (!PACK.selected.size) selectTier(PACK.tier === 'custom' ? 'lite' : PACK.tier, false);
+            document.querySelectorAll('input[name="pack-tier"]').forEach((r) => {
+                r.checked = r.value === PACK.tier;
+            });
+            renderCustomList();
+            renderPackTotals();
+            renderPackRows();
+            renderPackActions();
+        }
+
+        function tierComponents(name) {
+            const tier = PACK.info && (PACK.info.tiers || {})[name];
+            return tier ? tier.components.slice() : [];
+        }
+
+        function tierSize(info, ids) {
+            let total = 0;
+            for (const id of ids) {
+                const c = (info.components || []).find((x) => x.id === id);
+                if (c) total += c.size || 0;
+            }
+            return total;
+        }
+
+        function selectTier(name, doRender = true) {
+            PACK.tier = name;
+            if (name !== 'custom') PACK.selected = new Set(tierComponents(name));
+            else if (!PACK.selected.size) PACK.selected = new Set(tierComponents('lite'));
+            if (doRender) {
+                document.querySelectorAll('input[name="pack-tier"]').forEach((r) => {
+                    r.checked = r.value === name;
+                });
+                renderCustomList();
+                renderPackTotals();
+                renderPackActions();
             }
         }
 
-        async function reflexOnboardSkip() {
-            await markReflexOnboardDone(false);
-            closeOnboarding();
+        function toggleComponent(id, on) {
+            if (on) PACK.selected.add(id); else PACK.selected.delete(id);
+            PACK.tier = 'custom';
+            document.querySelectorAll('input[name="pack-tier"]').forEach((r) => {
+                r.checked = r.value === 'custom';
+            });
+            renderPackTotals();
+            renderPackActions();
+        }
+
+        function renderCustomList() {
+            const box = document.getElementById('pack-custom-list');
+            if (!box || !PACK.info) return;
+            const custom = PACK.tier === 'custom';
+            box.hidden = !custom;
+            if (!custom) { box.innerHTML = ''; return; }
+            box.innerHTML = '';
+            for (const c of PACK.info.components || []) {
+                const row = document.createElement('div');
+                row.className = 'pack-comp';
+                const left = document.createElement('span');
+                left.className = 'pack-comp-name';
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = PACK.selected.has(c.id);
+                cb.disabled = !!c.installed;
+                cb.onchange = () => toggleComponent(c.id, cb.checked);
+                const label = document.createElement('span');
+                label.textContent = c.name + (c.installed ? ' ✓' : '');
+                left.appendChild(cb);
+                left.appendChild(label);
+                const right = document.createElement('span');
+                right.className = 'pack-comp-size';
+                right.textContent = fmtSize(c.size);
+                row.appendChild(left);
+                row.appendChild(right);
+                box.appendChild(row);
+            }
+        }
+
+        function selectedComponents() {
+            return (PACK.info ? PACK.info.components : []).filter((c) => PACK.selected.has(c.id));
+        }
+
+        function renderPackTotals() {
+            const comps = selectedComponents();
+            const total = comps.reduce((n, c) => n + (c.size || 0), 0);
+            const el = document.getElementById('pack-total');
+            if (el) el.textContent = comps.length ? `Total: ${fmtSize(total)}` : 'Pick at least one component.';
+
+            const box = document.getElementById('pack-licences');
+            if (box) {
+                box.innerHTML = '';
+                for (const c of comps) {
+                    if (!c.requires_accept) continue;
+                    const wrap = document.createElement('div');
+                    wrap.className = 'pack-licence';
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    cb.dataset.licence = c.licence;
+                    cb.id = 'pack-accept-' + c.id;
+                    const label = document.createElement('label');
+                    label.htmlFor = cb.id;
+                    label.textContent = `I accept the ${c.licence} for ${c.name}`;
+                    if (c.licence_url) {
+                        label.appendChild(document.createTextNode(' '));
+                        const a = document.createElement('a');
+                        a.href = '#';
+                        a.textContent = '(view licence)';
+                        a.onclick = (ev) => { ev.preventDefault(); invoke('reflex_open_licence', { url: c.licence_url }).catch(() => {}); };
+                        label.appendChild(a);
+                    }
+                    wrap.appendChild(cb);
+                    wrap.appendChild(label);
+                    box.appendChild(wrap);
+                }
+            }
+        }
+
+        function renderPackActions() {
+            const btn = document.getElementById('pack-download-all');
+            const cancel = document.getElementById('pack-cancel');
+            const comps = selectedComponents();
+            const allInstalled = comps.length > 0 && comps.every((c) => c.installed);
+            if (btn) {
+                btn.disabled = PACK.running || comps.length === 0 || allInstalled;
+                btn.textContent = PACK.running ? 'Downloading…' : (allInstalled ? 'All installed ✓' : 'Download all');
+            }
+            if (cancel) cancel.style.display = PACK.running ? '' : 'none';
+        }
+
+        function renderPackRows() {
+            const box = document.getElementById('pack-rows');
+            if (!box || !PACK.info) return;
+            const comps = selectedComponents();
+            box.innerHTML = '';
+            for (const c of comps) {
+                const row = document.createElement('div');
+                row.className = 'pack-row';
+                row.dataset.component = c.id;
+                const mark = document.createElement('span');
+                mark.className = 'pack-row-mark';
+                mark.textContent = c.installed ? '✓' : '·';
+                if (c.installed) row.classList.add('is-done');
+                const name = document.createElement('span');
+                name.className = 'pack-row-name';
+                name.textContent = c.name;
+                const bar = document.createElement('span');
+                bar.className = 'pack-row-bar';
+                bar.textContent = c.installed ? '' : fmtSize(c.size);
+                row.appendChild(mark);
+                row.appendChild(name);
+                row.appendChild(bar);
+                box.appendChild(row);
+            }
+        }
+
+        function applyProgress(p) {
+            const row = document.querySelector(`.pack-row[data-component="${p.component}"]`);
+            const info = PACK.info;
+            if (!row || !info) return;
+            const comp = (info.components || []).find((c) => c.id === p.component);
+            const mark = row.querySelector('.pack-row-mark');
+            const bar = row.querySelector('.pack-row-bar');
+            const total = p.total || (comp ? comp.size : 0);
+            const pct = total > 0 ? Math.min(1, (p.done || 0) / total) : 0;
+            if (p.phase === 'error' || p.phase === 'cancelled') {
+                row.classList.add('is-error');
+                mark.textContent = p.phase === 'cancelled' ? '×' : '!';
+                bar.textContent = p.phase === 'cancelled' ? 'cancelled' : 'failed';
+                return;
+            }
+            if (p.phase === 'done') {
+                row.classList.add('is-done');
+                mark.textContent = '✓';
+                bar.textContent = '';
+                return;
+            }
+            row.classList.remove('is-done');
+            mark.textContent = '·';
+            bar.textContent = bar8(pct) + ' ' + Math.round(pct * 100) + '%';
+            updateEta();
+        }
+
+        function bar8(pct) {
+            const filled = Math.round(pct * 8);
+            return '▓'.repeat(filled) + '░'.repeat(8 - filled);
+        }
+
+        function updateEta() {
+            const el = document.getElementById('pack-eta');
+            if (!el) return;
+            const comps = selectedComponents();
+            let done = 0, total = 0;
+            for (const c of comps) {
+                total += c.size || 0;
+                const row = document.querySelector(`.pack-row[data-component="${c.id}"]`);
+                if (row && row.classList.contains('is-done')) done += c.size || 0;
+            }
+            if (!PACK.running) { el.textContent = ''; return; }
+            if (!PACK.rate || done <= 0) { el.textContent = 'ETA …'; return; }
+            const secs = Math.max(1, Math.round((total - done) / PACK.rate));
+            el.textContent = 'ETA ' + (secs >= 60 ? Math.round(secs / 60) + ' m' : secs + ' s');
+        }
+
+        async function downloadAll() {
+            const comps = selectedComponents();
+            if (!comps.length) return;
+            const accepted = Array.from(document.querySelectorAll('.pack-licence input:checked'))
+                .map((i) => i.dataset.licence);
+            PACK.running = true;
+            PACK.rate = 0;
+            PACK.started = Date.now();
+            renderPackActions();
+            renderPackRows();
+            const st = document.getElementById('pack-status');
+            if (st) st.textContent = 'Downloading… you can close this window; it keeps going.';
+            try {
+                await invoke('pack_install', { args: { components: comps.map((c) => c.id), accepted_licences: accepted } });
+                if (st) st.textContent = 'Ready.';
+                await markReflexOnboardDone(true);
+            } catch (e) {
+                if (st) st.textContent = String(e).includes('cancelled') ? 'Cancelled.' : 'Download failed: ' + e;
+            } finally {
+                PACK.running = false;
+                renderPackActions();
+                updateEta();
+                await loadPack();
+            }
+        }
+
+        async function cancelDownload() {
+            try { await invoke('pack_cancel'); } catch (e) { /* ignore */ }
+        }
+
+        // ---- Optional: connect a big model / plugins --------------------------
+
+        async function connectBigModel() {
+            try { await invoke('open_settings', { section: 'providers' }); } catch (e) { /* ignore */ }
+        }
+
+        async function openPlugins() {
+            try { await invoke('open_settings', { section: 'plugins' }); } catch (e) { /* ignore */ }
+        }
+
+        async function detectLocalProviders() {
+            const el = document.getElementById('detect-local-result');
+            if (el) el.textContent = 'Probing local ports…';
+            try {
+                const found = await invoke('detect_local_providers');
+                if (!found.length) {
+                    if (el) el.textContent = 'No local providers answered. You can add one in Settings → AI Provider Hub.';
+                    return;
+                }
+                const d = found[0];
+                const port = (d.base_url.match(/:(\d+)/) || [])[1] || '';
+                if (el) el.textContent = `Found ${d.name}${port ? ' on :' + port : ''} — use it?`;
+                const btn = document.createElement('button');
+                btn.className = 'open-settings-btn';
+                btn.textContent = 'Use it';
+                btn.onclick = async () => {
+                    try {
+                        const cfg = await invoke('get_config');
+                        if (!cfg.providers || !cfg.providers.length) {
+                            cfg.providers = [{ name: 'Primary', base_url: cfg.provider_url || d.base_url, api_key: null, model: d.models[0] || 'local-model', vision_model: d.models[0] || 'local-model' }];
+                        }
+                        if (!cfg.providers.find((p) => p.name === d.name)) {
+                            cfg.providers.push({ name: d.name, base_url: d.base_url, api_key: null, model: d.models[0] || '', vision_model: d.models[0] || '', supports_tools: true, supports_vision: false });
+                            cfg.fallback_order = cfg.providers.map((p) => p.name);
+                            await invoke('update_config', { newConfig: cfg });
+                        }
+                        if (el) el.textContent = `${d.name} connected.`;
+                        btn.remove();
+                    } catch (e) {
+                        if (el) el.textContent = 'Could not connect: ' + e;
+                    }
+                };
+                if (el) el.appendChild(btn);
+            } catch (e) {
+                if (el) el.textContent = 'Detect failed: ' + e;
+            }
+        }
+
+        // ---- helpers ----------------------------------------------------------
+
+        function fmtSize(bytes) {
+            if (!bytes) return '0 MB';
+            const mb = bytes / (1024 * 1024);
+            if (mb >= 1024) return (mb / 1024).toFixed(1) + ' GB';
+            return Math.round(mb) + ' MB';
         }
 
         async function markReflexOnboardDone(enabled) {
@@ -267,9 +680,9 @@
         }
 
         function closeOnboarding() {
-            // Dismiss for this version, then close. Mark the optional reflex
-            // step done so it is not re-offered (non-blocking); leave the
-            // enabled flag untouched so a download is not undone.
+            // Dismiss for this version, then close. Mark the optional pack step
+            // done so it is not re-offered (non-blocking); leave the enabled
+            // flag untouched so a running download is not undone.
             invoke('dismiss_onboarding').catch(() => {});
             markReflexOnboardDone(undefined);
             const win = window.__TAURI__?.window?.getCurrentWindow?.();
@@ -282,15 +695,38 @@
         // Re-check every 2 s while open.
         setInterval(checkPermissions, 2000);
 
+        // Auto-close only when permissions are granted AND no download is running.
+        function maybeAutoClose() {
+            if (allGranted && !PACK.running) {
+                const done = document.getElementById('done-btn');
+                if (done) done.textContent = 'All set ✓';
+                setTimeout(closeOnboarding, 1200);
+            }
+        }
+
         try {
-            window.__TAURI__.event.listen('reflex://download', (event) => {
+            window.__TAURI__.event.listen('pack://progress', (event) => {
                 const p = event.payload || {};
-                const el = document.getElementById('reflex-onb-progress');
-                if (el) el.textContent = p.done ? 'Download complete.' : `${p.what || 'Downloading'} ${Math.round(p.pct || 0)}%`;
+                if (p.component === 'pack') { PACK.running = false; renderPackActions(); updateEta(); loadPack(); return; }
+                PACK.running = true;
+                if (PACK.started && p.total > 0 && p.done > 0) {
+                    const secs = (Date.now() - PACK.started) / 1000;
+                    if (secs > 0) PACK.rate = p.done / secs;
+                }
+                applyProgress(p);
+                renderPackActions();
             });
         } catch (e) { /* older runtime */ }
 
-        loadOnboardReflex();
+        document.querySelectorAll('input[name="pack-tier"]').forEach((r) => {
+            r.addEventListener('change', () => selectTier(r.value));
+        });
+        const dlBtn = document.getElementById('pack-download-all');
+        if (dlBtn) dlBtn.onclick = downloadAll;
+        const cancelBtn = document.getElementById('pack-cancel');
+        if (cancelBtn) cancelBtn.onclick = cancelDownload;
+
+        loadPack();
         checkPermissions();
     </script>
 </body>

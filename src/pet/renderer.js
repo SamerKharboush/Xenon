@@ -104,6 +104,21 @@ class Renderer {
 
         listen('typed-message-open', () => this.showTypedInput());
 
+        // Local pack download (issue #13): react with an EXISTING Pet State
+        // only — Thinking while a download/verify/extract is running, back to
+        // Idle when it ends. Never a new state.
+        listen('pack://progress', (event) => {
+            const p = event.payload || {};
+            const phase = p.phase || '';
+            const running = phase === 'download' || phase === 'verify'
+                || phase === 'extract' || phase === 'verifying';
+            if (running) {
+                this.animator.setState(STATES.THINKING);
+            } else if (this.animator.state === STATES.THINKING) {
+                this.animator.setState(STATES.IDLE);
+            }
+        });
+
         listen('audio-level', (event) => {
             const raw = event.payload;
             const v = typeof raw === 'number' ? raw : raw && typeof raw.rms === 'number' ? raw.rms : 0;

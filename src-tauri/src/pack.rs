@@ -11,6 +11,7 @@
 //! Tauri commands call. `recommend` is pure.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
@@ -171,6 +172,9 @@ pub fn bundled_manifest() -> PackManifest {
 pub struct DeviceInfo {
     /// `arm64` or `x86_64`.
     pub arch: String,
+    /// Friendly model name ("Mac Pro") when `hw.model` maps to a known one.
+    #[serde(default)]
+    pub model: String,
     pub cpu_brand: String,
     pub physical_cores: u32,
     pub logical_cores: u32,
@@ -198,6 +202,7 @@ pub fn device_info(app_data: &Path) -> DeviceInfo {
         .unwrap_or_default()
         .trim()
         .to_string();
+    let model = sysctl_str("hw.model").map(|m| friendly_model_name(&m)).unwrap_or_default();
     let ram_gb = parse_ram_gb(&sysctl_str("hw.memsize").unwrap_or_default()).unwrap_or(0.0);
     let macos = sysctl_str("kern.osproductversion")
         .unwrap_or_default()
@@ -212,6 +217,7 @@ pub fn device_info(app_data: &Path) -> DeviceInfo {
     .unwrap_or_default();
     DeviceInfo {
         arch,
+        model,
         cpu_brand,
         physical_cores: physical.max(1),
         logical_cores: logical.max(physical.max(1)),
@@ -228,6 +234,31 @@ pub fn normalize_arch(arch: &str) -> String {
         "aarch64" | "arm64" | "arm64e" => "arm64".to_string(),
         other => other.to_string(),
     }
+}
+
+/// `hw.model` identifier → friendly name ("MacPro6,1" → "Mac Pro").
+/// Unknown identifiers are returned as-is (trailing `,N` stripped).
+pub fn friendly_model_name(identifier: &str) -> String {
+    let id = identifier.trim();
+    let base = id.split(',').next().unwrap_or(id).trim();
+    let name = if base.starts_with("MacBookPro") {
+        "MacBook Pro"
+    } else if base.starts_with("MacBookAir") {
+        "MacBook Air"
+    } else if base.starts_with("MacBook") {
+        "MacBook"
+    } else if base.starts_with("MacPro") {
+        "Mac Pro"
+    } else if base.starts_with("Macmini") {
+        "Mac mini"
+    } else if base.starts_with("MacStudio") {
+        "Mac Studio"
+    } else if base.starts_with("iMac") {
+        "iMac"
+    } else {
+        base
+    };
+    name.to_string()
 }
 
 fn round1(v: f64) -> f64 {
@@ -683,6 +714,10 @@ fn is_cancelled_err(e: &anyhow::Error) -> bool {
 pub struct PackManager {
     install_lock: Mutex<()>,
     cancel_tx: watch::Sender<bool>,
+    /// True from `pack_install` start until it returns (any outcome).
+    installing: AtomicBool,
+    /// Latest progress per component, so a reopened window shows live state.
+    last: std::sync::Mutex<Vec<Progress>>,
 }
 
 impl PackManager {
@@ -690,6 +725,8 @@ impl PackManager {
         Arc::new(Self {
             install_lock: Mutex::new(()),
             cancel_tx: watch::channel(false).0,
+            installing: AtomicBool::new(false),
+            last: std::sync::Mutex::new(Vec::new()),
         })
     }
     pub fn cancel(&self) {
@@ -698,6 +735,29 @@ impl PackManager {
     pub fn cancelled_fn(&self) -> impl Fn() -> bool + Send + Sync {
         let rx = self.cancel_tx.subscribe();
         move || *rx.borrow()
+    }
+    /// A pack install is running right now (the window may have been closed).
+    pub fn installing(&self) -> bool {
+        self.installing.load(Ordering::SeqCst)
+    }
+    /// Remember the latest progress for a component (reopen shows it).
+    pub fn record(&self, p: &Progress) {
+        let mut last = self.last.lock().unwrap();
+        match last.iter_mut().find(|q| q.component == p.component) {
+            Some(slot) => *slot = p.clone(),
+            None => last.push(p.clone()),
+        }
+    }
+    /// Latest progress per component (empty when nothing has run yet).
+    pub fn progress(&self) -> Vec<Progress> {
+        self.last.lock().unwrap().clone()
+    }
+}
+
+/// Tray tooltip while a pack download runs (issue #13). No-op without a tray.
+fn set_tray_tooltip(app: &tauri::AppHandle, text: &str) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(text.to_string()));
     }
 }
 
@@ -1058,6 +1118,10 @@ pub struct PackManifestInfo {
     pub recommended_tier: String,
     pub recommendation: Recommendation,
     pub device: DeviceInfo,
+    /// A pack install is running right now (the window may have been closed).
+    pub installing: bool,
+    /// Latest progress per component (empty when nothing has run yet).
+    pub progress: Vec<Progress>,
 }
 
 /// True when the component is installed per the bundled entry but the
@@ -1127,7 +1191,9 @@ pub async fn pack_device() -> DeviceInfo {
 }
 
 #[tauri::command]
-pub async fn pack_manifest() -> PackManifestInfo {
+pub async fn pack_manifest(
+    mgr: tauri::State<'_, Arc<PackManager>>,
+) -> Result<PackManifestInfo, String> {
     let man = crate::pack_remote::effective_manifest();
     let bundled = bundled_manifest();
     let roots = PackRoots::production();
@@ -1179,7 +1245,7 @@ pub async fn pack_manifest() -> PackManifestInfo {
         })
         .collect();
     let any_update = tier_updates.values().any(|v| *v);
-    PackManifestInfo {
+    Ok(PackManifestInfo {
         schema: man.schema,
         serial: man.serial,
         engine_tag: man.engine.tag.clone(),
@@ -1192,7 +1258,9 @@ pub async fn pack_manifest() -> PackManifestInfo {
         recommended_tier: rec.tier.clone(),
         recommendation: rec,
         device,
-    }
+        installing: mgr.installing(),
+        progress: mgr.progress(),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1206,6 +1274,10 @@ pub struct PackInstallArgs {
 }
 
 /// One pack install at a time; components sequential; cancellable.
+///
+/// Downloads are owned by the backend: closing the onboarding window does not
+/// cancel them. `installing` / `progress` on `PackManager` let a reopened
+/// window show live state, and the tray tooltip mirrors the percentage.
 #[tauri::command]
 pub async fn pack_install(
     app: tauri::AppHandle,
@@ -1213,13 +1285,27 @@ pub async fn pack_install(
     cfg: tauri::State<'_, crate::ui::ArcRwLockConfig>,
     args: PackInstallArgs,
 ) -> Result<(), String> {
-    use tauri::Emitter;
-
     let _guard = mgr
         .install_lock
         .try_lock()
         .map_err(|_| "a pack install is already in progress".to_string())?;
     let _ = mgr.cancel_tx.send_replace(false);
+    mgr.installing.store(true, Ordering::SeqCst);
+    let mgr = mgr.inner().clone();
+    let res = pack_install_run(&app, &mgr, &cfg, args).await;
+    mgr.installing.store(false, Ordering::SeqCst);
+    set_tray_tooltip(&app, "Xenon");
+    res
+}
+
+/// Body of `pack_install` (flags/tooltip are handled by the wrapper).
+async fn pack_install_run(
+    app: &tauri::AppHandle,
+    mgr: &Arc<PackManager>,
+    cfg: &crate::ui::ArcRwLockConfig,
+    args: PackInstallArgs,
+) -> Result<(), String> {
+    use tauri::Emitter;
 
     let man = crate::pack_remote::effective_manifest();
     let roots = PackRoots::production();
@@ -1228,7 +1314,15 @@ pub async fn pack_install(
 
     let cancel = mgr.cancelled_fn();
     let app2 = app.clone();
+    let mgr2 = mgr.clone();
+    let last_pct = AtomicU32::new(u32::MAX);
     let emit = move |p: Progress| {
+        mgr2.record(&p);
+        if let Some(pct) = p.done.checked_mul(100).and_then(|v| v.checked_div(p.total)).map(|v| (v as u32).min(100)) {
+            if pct != last_pct.swap(pct, Ordering::SeqCst) {
+                set_tray_tooltip(&app2, &format!("Downloading local pack {pct}%"));
+            }
+        }
         let _ = app2.emit(PACK_EVENT, &p);
     };
 
@@ -1395,6 +1489,7 @@ mod tests {
     fn dev(arch: &str, profile: &str, ram: f64, free: f64) -> DeviceInfo {
         DeviceInfo {
             arch: arch.into(),
+            model: String::new(),
             cpu_brand: String::new(),
             physical_cores: 12,
             logical_cores: 24,
@@ -1416,6 +1511,11 @@ mod tests {
         assert_eq!(free_gb_from_blocks(1 << 20, 4096), 4.0);
         assert_eq!(normalize_arch("aarch64"), "arm64");
         assert_eq!(normalize_arch("x86_64"), "x86_64");
+        assert_eq!(friendly_model_name("MacPro6,1"), "Mac Pro");
+        assert_eq!(friendly_model_name("MacBookAir9,1"), "MacBook Air");
+        assert_eq!(friendly_model_name("Macmini9,1"), "Mac mini");
+        assert_eq!(friendly_model_name("Unknown99,3"), "Unknown99");
+        assert_eq!(friendly_model_name(""), "");
     }
 
     #[test]

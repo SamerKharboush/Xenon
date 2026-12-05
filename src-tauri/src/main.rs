@@ -291,6 +291,7 @@ fn main() -> anyhow::Result<()> {
             ui::get_config,
             ui::update_config,
             ui::open_settings,
+            ui::take_settings_section,
             ui::dismiss_onboarding,
             ui::stop_speaking,
             permissions::get_permissions,
@@ -416,7 +417,7 @@ fn setup_tray(app: &tauri::App) -> anyhow::Result<()> {
                 let _ = voice::open_typed_message(app.app_handle().clone());
             }
             "settings" => {
-                let _ = ui::open_settings(app.app_handle().clone());
+                let _ = ui::open_settings(app.app_handle().clone(), None);
             }
             "check-updates" => {
                 let app = app.clone();

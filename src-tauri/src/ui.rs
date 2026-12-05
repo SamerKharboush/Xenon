@@ -196,6 +196,19 @@ pub fn show_settings<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(),
     Ok(())
 }
 
+/// Settings deep link requested by the onboarding cards ("Connect a big model",
+/// "Add plugins"). The settings page reads it once on load and scrolls there.
+static PENDING_SETTINGS_SECTION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Consume the pending Settings section (Settings page, on load).
+#[tauri::command]
+pub fn take_settings_section() -> Option<String> {
+    PENDING_SETTINGS_SECTION
+        .lock()
+        .unwrap()
+        .take()
+}
+
 /// Onboarding window, created on demand for the same reason as Settings.
 pub fn show_onboarding<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("onboarding") {
@@ -235,7 +248,10 @@ pub fn dismiss_onboarding(
 }
 
 #[tauri::command]
-pub fn open_settings(app: tauri::AppHandle) -> Result<(), String> {
+pub fn open_settings(app: tauri::AppHandle, section: Option<String>) -> Result<(), String> {
+    if let Some(section) = section {
+        *PENDING_SETTINGS_SECTION.lock().unwrap() = Some(section);
+    }
     show_settings(&app)
 }
 

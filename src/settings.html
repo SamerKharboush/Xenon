@@ -192,6 +192,17 @@
         .perm-section .perm-label { font-size: 14px; color: #3a2b34; }
         .perm-section .perm-desc { font-size: 12px; color: #9a8a9a; margin-top: 2px; }
         .update-row { display: flex; gap: 8px; flex-wrap: wrap; }
+        .pack-table-wrap { overflow-x: auto; max-width: 100%; }
+        .pack-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+        .pack-table th, .pack-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border, #e6ddd1); vertical-align: top; }
+        .pack-table th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+        .pack-name { font-weight: 700; }
+        .pack-sub { display: block; font-size: 0.78rem; opacity: 0.8; margin-top: 2px; }
+        .pack-status-installed { color: #2f7d3a; font-weight: 700; }
+        .pack-status-missing { opacity: 0.8; }
+        .pack-status-update { color: #a34a2a; font-weight: 700; }
+        .button-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+        .pack-progress { margin-top: 8px; font-weight: 600; }
     </style>
 </head>
 <body>
@@ -212,7 +223,7 @@
             </div>
         </div>
 
-        <div class="section">
+        <div class="section" id="providers-section">
             <h2>AI Provider Hub</h2>
             <div class="hint" style="margin-bottom:12px;">Configure one or more OpenAI-compatible endpoints. The primary provider is tried first; if it fails (connection error, timeout, 5xx), Xenon falls back to the next profile in the order below.</div>
 
@@ -256,6 +267,26 @@
                 <label for="reflex_rules_enabled">Instant commands (no AI for simple commands)</label>
             </div>
             <div class="hint">Handles "open Safari", "scroll down", "press command tab" and similar instantly, without calling the AI. On by default.</div>
+        </div>
+
+        <div class="section" id="local-pack-section">
+            <h2>Local pack</h2>
+            <p class="hint" id="pack-device">Checking this Mac…</p>
+            <div class="pack-table-wrap">
+                <table class="pack-table" id="pack-table">
+                    <thead>
+                        <tr><th>Component</th><th>Kind</th><th>Size</th><th>Licence</th><th>Status</th><th></th></tr>
+                    </thead>
+                    <tbody id="pack-tbody"></tbody>
+                </table>
+            </div>
+            <p class="hint">Total on disk: <strong id="pack-disk">0 B</strong></p>
+            <div class="button-row">
+                <button class="btn-primary" id="pack-updates" disabled>Check for newer models</button>
+            </div>
+            <p class="hint" id="pack-progress" hidden></p>
+            <p class="hint">Install a tier</p>
+            <div class="button-row" id="pack-tier-buttons"></div>
         </div>
 
         <div class="section" id="reflex-section">
@@ -308,8 +339,7 @@
             </div>
 
             <div class="field">
-                <button type="button" id="reflex-download" class="primary">Download</button>
-                <button type="button" id="reflex-remove" class="ghost">Remove</button>
+                <button type="button" class="ghost" onclick="document.getElementById('local-pack-section').scrollIntoView({behavior:'smooth'})">Downloads are in Local pack</button>
                 <span id="reflex-status" class="hint"></span>
                 <div id="reflex-progress" class="hint"></div>
             </div>
@@ -1994,11 +2024,218 @@
             })
             .catch(() => { /* support.json not present: skip */ });
 
+        // ── Local pack ────────────────────────────────────────────────────────
+        const packTbody = document.getElementById('pack-tbody');
+        const packDiskEl = document.getElementById('pack-disk');
+        const packUpdatesBtn = document.getElementById('pack-updates');
+        const packProgressEl = document.getElementById('pack-progress');
+        const packDeviceEl = document.getElementById('pack-device');
+        const PACK = { manifest: null, installed: [], updates: [], running: false, progress: {}, overall: null, phase: 'download' };
+        if (window.__TAURI__ && window.__TAURI__.event) {
+            window.__TAURI__.event.listen('pack://progress', (e) => {
+                window.dispatchEvent(new CustomEvent('pack://progress', { detail: e.payload || {} }));
+            });
+        }
+
+        function packSize(n) {
+            if (!n) return '0 B';
+            if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GB';
+            return Math.round(n / 1048576) + ' MB';
+        }
+        function packComp(id) { return PACK && PACK.manifest ? PACK.manifest.components.find((c) => c.id === id) : null; }
+        function tierSizeOf(ids) {
+            return (PACK.manifest ? PACK.manifest.components : [])
+                .filter((c) => ids.includes(c.id))
+                .reduce((s, c) => s + (c.size_bytes || 0), 0);
+        }
+        function packLicenceCell(c) {
+            if (!c.licence || c.licence.kind === 'none') return '<span class="pack-sub" style="margin:0">—</span>';
+            const name = c.licence.name || 'Licence';
+            const url = /^https:\/\//.test(c.licence.url || '') ? c.licence.url : '';
+            return url
+                ? `<a href="${url}" class="pack-licence-link">Read ${name}</a>`
+                : `<span class="pack-sub" style="margin:0">${name}</span>`;
+        }
+        function packStatusCell(c) {
+            const inst = PACK.installed.includes(c.id);
+            const up = PACK.updates.includes(c.id);
+            if (up) return '<span class="pack-status-update">Update available</span>';
+            if (inst) return '<span class="pack-status-installed">Installed</span>';
+            return '<span class="pack-status-missing">Not installed</span>';
+        }
+        function packActionCell(c) {
+            const inst = PACK.installed.includes(c.id);
+            const running = PACK.running;
+            if (running) {
+                const done = PACK.progress[c.id] === 'done';
+                return done ? '<span class="pack-status-installed">✓</span>' : '<span class="pack-sub" style="margin:0">…</span>';
+            }
+            if (inst) {
+                return `<button class="btn-secondary btn-sm" data-pack-remove="${c.id}">Remove</button>`;
+            }
+            return `<button class="btn-primary btn-sm" data-pack-add="${c.id}">Install</button>`;
+        }
+        function renderPackTable() {
+            if (!PACK.manifest) { packTbody.innerHTML = ''; return; }
+            packTbody.innerHTML = PACK.manifest.components.map((c) => `
+                <tr>
+                    <td><span class="pack-name">${c.name}</span><span class="pack-sub">${c.id}</span></td>
+                    <td>${c.kind}</td>
+                    <td>${packSize(c.size_bytes)}</td>
+                    <td>${packLicenceCell(c)}</td>
+                    <td>${packStatusCell(c)}</td>
+                    <td>${packActionCell(c)}</td>
+                </tr>`).join('');
+            const total = PACK.manifest.components
+                .filter((c) => PACK.installed.includes(c.id))
+                .reduce((s, c) => s + (c.size_bytes || 0), 0);
+            packDiskEl.textContent = packSize(total);
+            packUpdatesBtn.disabled = PACK.running || !PACK.manifest.components.some((c) => PACK.installed.includes(c.id));
+            const tierBtns = document.getElementById('pack-tier-buttons');
+            if (tierBtns) {
+                tierBtns.innerHTML = '';
+                for (const name of ['lite', 'standard', 'full']) {
+                    const t = (PACK.manifest.tiers || {})[name];
+                    if (!t) continue;
+                    const b = document.createElement('button');
+                    b.className = name === PACK.manifest.recommended_tier ? 'btn-primary' : 'btn-secondary';
+                    b.dataset.packTier = name;
+                    b.textContent = name[0].toUpperCase() + name.slice(1) +
+                        (name === PACK.manifest.recommended_tier ? ' · Recommended' : '') +
+                        ' (~' + packSize(tierSizeOf(t.components)) + ')';
+                    b.title = t.note || '';
+                    b.disabled = PACK.running;
+                    b.addEventListener('click', () => installPackTier(name));
+                    tierBtns.appendChild(b);
+                }
+            }
+            packTbody.querySelectorAll('[data-pack-add]').forEach((btn) => {
+                btn.addEventListener('click', () => installPackComponents([btn.dataset.packAdd]));
+            });
+            packTbody.querySelectorAll('[data-pack-remove]').forEach((btn) => {
+                btn.addEventListener('click', () => removePackComponent(btn.dataset.packRemove));
+            });
+        }
+        async function loadLocalPack() {
+            try {
+                const m = await invoke('pack_manifest');
+                PACK.manifest = m;
+                PACK.installed = m.installed || [];
+                PACK.updates = m.updates || [];
+                PACK.running = !!m.installing;
+                if (m.installing && m.progress) {
+                    for (const p of m.progress) PACK.progress[p.component] = p.phase;
+                }
+                if (PACK.running) {
+                    packProgressEl.hidden = false;
+                    const overall = PACK.overall || { done: 0, total: 0, eta_secs: 0 };
+                    packProgressEl.textContent = overall.total > 0
+                        ? `Installing local pack… ${Math.round(100 * overall.done / Math.max(1, overall.total))}%`
+                        : 'Installing local pack…';
+                } else {
+                    packProgressEl.hidden = true;
+                }
+                const d = m.device || {};
+                packDeviceEl.textContent = d.recommended_tier
+                    ? `${d.cores ? d.cores + '-core ' : ''}${d.ram_gb} GB · ${d.model || 'this Mac'} · Recommended: ${d.recommended_tier}`
+                    : (d.model || 'this Mac');
+                renderPackTable();
+            } catch (e) {
+                packDeviceEl.textContent = 'Could not read local pack: ' + e;
+            }
+        }
+        async function installPackComponents(ids, licences) {
+            if (PACK.running) return;
+            PACK.running = true;
+            PACK.phase = 'download';
+            packProgressEl.hidden = false;
+            packProgressEl.textContent = 'Starting…';
+            renderPackTable();
+            try {
+                await invoke('pack_install', { args: { components: ids, accepted_licences: licences || [] } });
+            } catch (e) {
+                PACK.running = false;
+                packProgressEl.hidden = true;
+                alert('Install failed: ' + e);
+            }
+            await loadLocalPack();
+        }
+        async function installPackTier(tier) {
+            const t = PACK.manifest && (PACK.manifest.tiers || {})[tier];
+            const ids = t ? t.components.slice() : [];
+            const licences = ids.map((id) => packComp(id)).filter(Boolean)
+                .map((c) => (c.licence && c.licence.kind !== 'none' ? c.id : null)).filter(Boolean);
+            await installPackComponents(ids, licences);
+        }
+        async function removePackComponent(id) {
+            try {
+                await invoke('pack_remove', { id });
+                await loadLocalPack();
+            } catch (e) {
+                alert('Remove failed: ' + e);
+            }
+        }
+        async function checkPackUpdates() {
+            packUpdatesBtn.disabled = true;
+            const prev = packUpdatesBtn.textContent;
+            packUpdatesBtn.textContent = 'Checking…';
+            try {
+                await invoke('pack_check_updates', { args: { force: true } });
+                await loadLocalPack();
+            } catch (e) {
+                alert('Update check failed: ' + e);
+            } finally {
+                packUpdatesBtn.textContent = prev;
+                packUpdatesBtn.disabled = false;
+            }
+        }
+        packUpdatesBtn.addEventListener('click', checkPackUpdates);
+        window.addEventListener('pack://progress', (e) => {
+            const p = e.detail || {};
+            if (!p.component) return;
+            if (p.component === 'pack') {
+                if (typeof p.done === 'number' && typeof p.total === 'number') {
+                    PACK.overall = { done: p.done, total: p.total, eta_secs: 0 };
+                }
+                PACK.running = p.phase !== 'done' && p.phase !== 'error' && p.phase !== 'cancelled';
+                if (!PACK.running) {
+                    packProgressEl.hidden = true;
+                    loadLocalPack();
+                } else if (PACK.overall && PACK.overall.total > 0) {
+                    packProgressEl.hidden = false;
+                    packProgressEl.textContent = `Installing local pack… ${Math.round(100 * PACK.overall.done / PACK.overall.total)}%`;
+                }
+                return;
+            }
+            PACK.progress[p.component] = p.phase;
+            PACK.phase = p.phase;
+            if (p.phase === 'error' || p.phase === 'cancelled') {
+                PACK.running = false;
+                packProgressEl.hidden = true;
+                loadLocalPack();
+                return;
+            }
+            packProgressEl.hidden = false;
+            if (PACK.overall && PACK.overall.total > 0) {
+                packProgressEl.textContent = `${p.component} · ${Math.round(100 * PACK.overall.done / PACK.overall.total)}%`;
+            } else {
+                packProgressEl.textContent = p.component + '…';
+            }
+            renderPackTable();
+        });
+
         loadPresets();
 
         wireReflex();
         loadConfig().then(loadVoices);
         refreshPermissions();
+        loadLocalPack();
+        invoke('take_settings_section').then((section) => {
+            if (!section) return;
+            const target = document.getElementById(section === 'providers' ? 'providers-section'
+                : section === 'plugins' ? 'plugins-section' : 'local-pack-section');
+            if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }).catch(() => { /* section param unsupported: ignore */ });
     </script>
 </body>
 </html>
