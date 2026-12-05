@@ -257,3 +257,43 @@ still denied on this host).
   2 Partial / 2 Missing). New test
   `test_first_sentence_spoken_before_stream_ends` measures the first sentence
   spoken at 301 ms vs 603 ms stream total. Release build + sign + DMG verified.
+## ASR on Intel (Ivy Bridge)
+
+Date: 2026-12-05. Machine: Intel Xeon E5-2697 v2 (Ivy Bridge-EP), 12 threads,
+no AVX2/FMA (AVX1.0 + F16C). `sherpa-onnx` 2.0.1 (bundled ONNX Runtime) runs
+on x86_64 macOS here — the existing Kokoro TTS synthesizes correctly
+(`tts::tests::tts_kokoro_synthesizes_hello` passes). Harness:
+`src-tauri/examples/asr_bench.rs` (release). Raw output in
+`scripts/stress/out/asr/` (`asr-summary.tsv`, `bench.log`, `clips/`).
+
+Method: 24 command clips (3–10 words, known ground truth) — 12 generated with
+the installed Kokoro TTS (speakers cycled) and 12 with macOS `say` (Samantha /
+Daniel) — resampled to 16 kHz mono. WER is word-level Levenshtein over the
+normalised transcript. Latency is per-clip decode time (whisper `full()` /
+sherpa `decode()`), reported p50/p95 across the 24 clips. RAM is process RSS
+after each engine loads (engines run sequentially in one process, so RSS is a
+cumulative high-water mark, not a clean per-model figure).
+
+| Engine | n | WER | p50 ms | p95 ms | RSS KB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| whisper base.en (Intel default) | 24 | 0.093 | 972 | 1029 | 1,028,988 |
+| whisper tiny.en | 24 | 0.190 | 544 | 582 | 1,203,100 |
+| Parakeet TDT 0.6B v3 int8 | 24 | 0.126 | 793 | 1032 | 1,610,944 |
+| Qwen3-ASR-0.6B int8 | 24 | 0.176 | 4074 | 4768 | 2,431,492 |
+
+Result: **no engine beats whisper base.en on both WER and p50.**
+
+- Parakeet v3 is faster (p50 793 ms vs 972 ms) but less accurate (WER 0.126 vs
+  0.093).
+- tiny.en is fastest (544 ms) but least accurate (WER 0.190).
+- Qwen3-ASR is slower and less accurate here (4.1 s p50).
+
+Per the brief, the Intel default stays whisper `base.en` and **no `stt_engine`
+config field / fetch-models entry is added** (the "only if it wins on both"
+gate is not met). Parakeet v3 is the closest candidate and the one to revisit
+if a faster/quantised build or a better clip set changes the WER/latency
+trade-off.
+
+Pocket-TTS: `sherpa-onnx` 2.0.1 **does** support it
+(`OfflineTtsPocketModelConfig`, package `sherpa-onnx-pocket-tts-int8-2026-01-26`).
+Not integrated — noted only, per the brief.

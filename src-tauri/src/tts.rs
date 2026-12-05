@@ -78,6 +78,88 @@ impl SpeechQueue {
     }
 }
 
+/// Remove URL tokens so the pet does not read links aloud (ADR-0008 web tools).
+/// A token is a URL when it carries a scheme (`://`) or starts with `www.`.
+fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("://") || lower.starts_with("www.") {
+            continue;
+        }
+        out.push_str(token);
+        out.push(' ');
+    }
+    out.trim().to_string()
+}
+
+/// Split *text* into complete sentences, keeping the trailing fragment (a reply
+/// with no final punctuation still gets spoken). Boundaries are `.`/`!`/`?`
+/// followed by whitespace or end-of-input, and newlines. Decimals (`3.5`),
+/// common abbreviations (`Mr.`, `Dr.`) and single-letter initials (`J.`) are
+/// not boundaries; a URL's dots are never boundaries because they are followed
+/// by non-space characters.
+fn split_sentences(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 0..bytes.len() {
+        if is_sentence_end(bytes, i) {
+            let s = text[start..=i].trim();
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+            start = i + 1;
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn is_sentence_end(bytes: &[u8], i: usize) -> bool {
+    let b = bytes[i];
+    if b == b'\n' {
+        return true;
+    }
+    if b != b'.' && b != b'!' && b != b'?' {
+        return false;
+    }
+    // Must be at end or followed by whitespace / closing quote.
+    match bytes.get(i + 1) {
+        None => {}
+        Some(&c) if c == b' ' || c == b'\t' || c == b'\n' || c == b'"' => {}
+        Some(_) => return false,
+    }
+    if b == b'.' {
+        // Decimal: digit.digit.
+        let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+        let next_digit = bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+        if prev_digit && next_digit {
+            return false;
+        }
+        // Walk back to the word before the period.
+        let mut ws = i;
+        while ws > 0 && bytes[ws - 1].is_ascii_alphanumeric() {
+            ws -= 1;
+        }
+        let word = &bytes[ws..i];
+        if word.len() == 1 {
+            return false; // single-letter initial (J. Smith)
+        }
+        const ABBREVS: &[&[u8]] = &[
+            b"mr", b"mrs", b"ms", b"dr", b"prof", b"sr", b"jr", b"st", b"vs", b"etc",
+        ];
+        let lower: Vec<u8> = word.iter().map(|b| b.to_ascii_lowercase()).collect();
+        if ABBREVS.contains(&lower.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Shared between the synthesis worker, the level ticker and the cpal
 /// callback. `cursor` is the index of the next sample to be played.
 struct Playback {
@@ -148,20 +230,29 @@ impl Tts {
         let _ = self.sender().send(TtsCommand::Preload);
     }
 
-    /// Enqueue one sentence. Never blocks: the worker does synthesis.
+    /// Enqueue one reply. The text is sentence-chunked here so playback can
+    /// start after the first complete sentence instead of waiting for the whole
+    /// reply: each sentence becomes its own queue item, and the worker
+    /// synthesizes chunk N+1 while chunk N is still playing. Never blocks.
     pub fn speak(&self, text: &str) -> Result<()> {
         let enabled = self
             .config
             .try_read()
             .map(|c| c.tts_enabled)
             .unwrap_or(true);
-        if !enabled || text.trim().is_empty() {
+        if !enabled {
+            return Ok(());
+        }
+        let sentences = split_sentences(&strip_urls(text));
+        if sentences.is_empty() {
             return Ok(());
         }
         self.busy.store(true, Ordering::SeqCst);
-        self.sender()
-            .send(TtsCommand::Speak(text.to_string()))
-            .context("tts worker stopped")?;
+        for sentence in sentences {
+            self.sender()
+                .send(TtsCommand::Speak(sentence))
+                .context("tts worker stopped")?;
+        }
         Ok(())
     }
 
@@ -1417,6 +1508,57 @@ mod tests {
         q.push("two".into());
         q.clear();
         assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn split_keeps_abbreviations_and_decimals_together() {
+        let s = split_sentences("Mr. Smith paid 3.5 dollars. Dr. Jones left!");
+        assert_eq!(
+            s,
+            vec!["Mr. Smith paid 3.5 dollars.", "Dr. Jones left!"]
+        );
+    }
+
+    #[test]
+    fn split_speaks_trailing_fragment_without_punctuation() {
+        let s = split_sentences("First one. Second one without a period");
+        assert_eq!(s, vec!["First one.", "Second one without a period"]);
+    }
+
+    #[test]
+    fn split_does_not_break_urls() {
+        // The dots inside a URL are followed by non-space, so never a boundary.
+        let s = split_sentences("See https://example.com/a.b for docs. Done.");
+        assert_eq!(s, vec!["See https://example.com/a.b for docs.", "Done."]);
+    }
+
+    #[test]
+    fn strip_urls_removes_links_from_speech() {
+        assert_eq!(
+            strip_urls("Open https://example.com now and www.foo.com too"),
+            "Open now and too"
+        );
+    }
+
+    #[test]
+    fn queue_cancel_discards_all_split_chunks() {
+        // A stop mid-reply must drop every queued chunk, not just the head.
+        let q = SpeechQueue::default();
+        for s in split_sentences("One. Two. Three. Four.") {
+            q.push(s);
+        }
+        assert_eq!(q.pop().as_deref(), Some("One."));
+        q.clear();
+        assert!(q.pop().is_none(), "stop must discard the whole queue");
+    }
+
+    #[test]
+    fn stop_clears_busy_and_queue() {
+        let tts = Tts::new(Arc::new(RwLock::new(XenonConfig::default())));
+        // No worker started yet: stop() must still clear busy and be a no-op.
+        tts.busy.store(true, Ordering::SeqCst);
+        tts.stop();
+        assert!(!tts.is_busy(), "stop must clear busy");
     }
 
     #[test]
