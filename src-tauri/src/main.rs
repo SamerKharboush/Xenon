@@ -6,6 +6,7 @@ mod config;
 mod cursor;
 mod engine;
 mod events;
+mod gate;
 mod grounding;
 mod headless;
 mod hub;
@@ -285,6 +286,8 @@ fn main() -> anyhow::Result<()> {
             engine::reflex_remove,
             engine::reflex_start,
             engine::reflex_stop,
+            engine::reflex_manifest,
+            engine::reflex_open_licence,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -312,6 +315,8 @@ fn setup_tray(app: &tauri::App) -> anyhow::Result<()> {
     let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let check_item = MenuItem::with_id(app, "check-updates", "Check for Updates…", true, None::<&str>)?;
     let support_item = MenuItem::with_id(app, "support", "Support Xenon ♥", true, None::<&str>)?;
+    let escalations_item =
+        MenuItem::with_id(app, "escalations", "Escalations today", false, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
@@ -323,6 +328,7 @@ fn setup_tray(app: &tauri::App) -> anyhow::Result<()> {
             &settings_item,
             &check_item,
             &support_item,
+            &escalations_item,
             &sep,
             &quit_item,
         ],

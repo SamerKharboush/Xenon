@@ -258,6 +258,58 @@
             <div class="hint">Handles "open Safari", "scroll down", "press command tab" and similar instantly, without calling the AI. On by default.</div>
         </div>
 
+        <div class="section" id="reflex-section">
+            <h2>Reflex</h2>
+            <div class="checkbox-field">
+                <input type="checkbox" id="reflex_enabled">
+                <label for="reflex_enabled">Fast local brain (quick local model for simple commands)</label>
+            </div>
+            <div class="hint">Optional on-device model that handles simple commands instantly. Escalations go to your Thinker.</div>
+
+            <div class="field">
+                <label for="reflex_cpu_profile">CPU profile</label>
+                <input type="text" id="reflex_cpu_profile" readonly>
+                <div class="hint" id="reflex-engine-info"></div>
+            </div>
+
+            <div class="field">
+                <label for="reflex_model">Model</label>
+                <select id="reflex_model"></select>
+                <div class="hint" id="reflex-model-info"></div>
+                <div class="checkbox-field">
+                    <input type="checkbox" id="reflex_requires_accept">
+                    <label for="reflex_requires_accept">I accept this model's licence (see link)</label>
+                </div>
+                <button type="button" id="reflex-licence-link" class="ghost">View licence</button>
+            </div>
+
+            <div class="field">
+                <label for="reflex_thinker">Thinker profile (escalations)</label>
+                <select id="reflex_thinker"></select>
+                <div class="hint">Used when the quick model is unsure (no default: pick one)</div>
+            </div>
+
+            <div class="field">
+                <label for="reflex_daily_cap">Daily escalation cap</label>
+                <input type="number" id="reflex_daily_cap" min="0" step="1">
+                <div class="hint">Max escalations to the thinker per day. 0 = unlimited. Default: 200.</div>
+            </div>
+
+            <div class="field">
+                <label for="reflex_quality">Speed ↔ quality</label>
+                <input type="range" id="reflex_quality" min="0" max="1" step="0.01">
+                <div class="hint" id="reflex-quality-hint"></div>
+            </div>
+
+            <div class="field">
+                <button type="button" id="reflex-download" class="primary">Download</button>
+                <button type="button" id="reflex-remove" class="ghost">Remove</button>
+                <span id="reflex-status" class="hint"></span>
+                <div id="reflex-progress" class="hint"></div>
+            </div>
+            <div class="hint" id="reflex-gate-results"></div>
+        </div>
+
         <div class="section">
             <h2>Agent</h2>
             <div class="field">
@@ -1117,6 +1169,15 @@
                 document.getElementById('browser_eval_enabled').checked = config.browser_eval_enabled === true;
                 document.getElementById('allow_scripts').checked = config.allow_scripts === true;
                 document.getElementById('reflex_rules_enabled').checked = config.reflex_rules_enabled !== false;
+                document.getElementById('reflex_enabled').checked = config.reflex_enabled === true;
+                document.getElementById('reflex_daily_cap').value = config.reflex_daily_cap ?? 200;
+                document.getElementById('reflex_quality').value = config.reflex_quality ?? 0.5;
+                document.getElementById('reflex_model').value = config.reflex_model || '';
+                document.getElementById('reflex_thinker').value = (config.roles || {}).thinker || '';
+                updateReflexQualityHint();
+                updateReflexGateResults(config.reflex_gate_results || {});
+                loadReflexManifest();
+                refreshReflexStatus();
                 document.getElementById('web_tools_enabled').checked = config.web_tools_enabled !== false;
                 document.getElementById('searxng_url').value = config.searxng_url || '';
 
@@ -1136,6 +1197,139 @@
             } catch (e) {
                 console.error('Failed to load config:', e);
             }
+        }
+
+        // ---- Reflex (spec §4.5) ----------------------------------------------
+
+        let reflexManifest = null;
+        let reflexStatusTimer = null;
+
+        async function loadReflexManifest() {
+            try {
+                reflexManifest = await invoke('reflex_manifest');
+                const cpu = document.getElementById('reflex_cpu_profile');
+                if (cpu) cpu.value = reflexManifest.cpuProfile || '';
+                const eng = document.getElementById('reflex-engine-info');
+                if (eng) eng.textContent = reflexManifest.engineInstalled
+                    ? `Engine installed (${reflexManifest.engineTag || 'default'})`
+                    : 'Engine not installed yet.';
+                const sel = document.getElementById('reflex_model');
+                if (sel) {
+                    sel.innerHTML = '';
+                    for (const m of reflexManifest.models || []) {
+                        const opt = document.createElement('option');
+                        opt.value = m.id;
+                        const mb = (m.size / (1024 * 1024)).toFixed(0);
+                        opt.textContent = `${m.name} (~${mb} MB)${m.installed ? ' ✓' : ''}`;
+                        sel.appendChild(opt);
+                    }
+                    if (config.reflex_model) sel.value = config.reflex_model;
+                    else {
+                        const def = (reflexManifest.models || []).find((m) => m.default);
+                        if (def) sel.value = def.id;
+                    }
+                }
+                updateReflexModelInfo();
+                const gateEl = document.getElementById('reflex-gate-results');
+                if (gateEl) updateReflexGateResults(config.reflex_gate_results || {});
+            } catch (e) {
+                console.error('reflex manifest failed', e);
+            }
+        }
+
+        function currentReflexModel() {
+            return (reflexManifest && reflexManifest.models || [])
+                .find((m) => m.id === document.getElementById('reflex_model').value);
+        }
+
+        function updateReflexModelInfo() {
+            const m = currentReflexModel();
+            const info = document.getElementById('reflex-model-info');
+            const accept = document.getElementById('reflex_requires_accept');
+            const link = document.getElementById('reflex-licence-link');
+            if (!m) return;
+            if (info) info.textContent = `Licence: ${m.licence}`;
+            if (accept) {
+                accept.parentElement.style.display = m.requiresAccept ? '' : 'none';
+                accept.checked = (config.reflex_licence_accepted || []).includes(m.id);
+            }
+            if (link) {
+                link.style.display = m.licenceUrl ? '' : 'none';
+                link.onclick = () => invoke('reflex_open_licence', { url: m.licenceUrl });
+            }
+        }
+
+        function updateReflexQualityHint() {
+            const q = Number(document.getElementById('reflex_quality').value);
+            const conf = (0.3 + 0.5 * q).toFixed(2);
+            const words = Math.round(35 - 20 * q);
+            const el = document.getElementById('reflex-quality-hint');
+            if (el) el.textContent = `Confidence ${conf} · up to ${words} words`;
+        }
+
+        function updateReflexGateResults(results) {
+            const el = document.getElementById('reflex-gate-results');
+            if (!el) return;
+            const parts = Object.entries(results || {}).map(([k, v]) => `${k}: ${Number(v).toFixed(2)}s`);
+            el.textContent = parts.length ? `Latency gate p50 — ${parts.join(', ')}` : '';
+        }
+
+        async function refreshReflexStatus() {
+            try {
+                const st = await invoke('reflex_status');
+                const el = document.getElementById('reflex-status');
+                if (el) el.textContent = st.state === 'running'
+                    ? `Running${st.tok_s ? ` · ${Math.round(st.tok_s)} tok/s` : ''}`
+                    : (st.state || 'stopped');
+            } catch (e) { /* ignore */ }
+        }
+
+        async function reflexDownload() {
+            const m = currentReflexModel();
+            if (!m) return;
+            if (m.requiresAccept && !document.getElementById('reflex_requires_accept').checked) {
+                alert('Please accept the licence before downloading.');
+                return;
+            }
+            try {
+                await invoke('reflex_install', { modelId: m.id, acceptLicence: true });
+            } catch (e) {
+                alert('Download failed: ' + e);
+            }
+        }
+
+        async function reflexRemove() {
+            try {
+                await invoke('reflex_remove');
+                await loadReflexManifest();
+            } catch (e) {
+                alert('Remove failed: ' + e);
+            }
+        }
+
+        function wireReflex() {
+            const dl = document.getElementById('reflex-download');
+            const rm = document.getElementById('reflex-remove');
+            const modelSel = document.getElementById('reflex_model');
+            const q = document.getElementById('reflex_quality');
+            if (dl) dl.onclick = reflexDownload;
+            if (rm) rm.onclick = reflexRemove;
+            if (modelSel) modelSel.onchange = updateReflexModelInfo;
+            if (q) q.oninput = updateReflexQualityHint;
+            try {
+                window.__TAURI__.event.listen('reflex://download', (event) => {
+                    const p = event.payload || {};
+                    const el = document.getElementById('reflex-progress');
+                    if (el) el.textContent = p.done
+                        ? 'Download complete.'
+                        : `${p.what || 'Downloading'} ${Math.round(p.pct || 0)}%`;
+                    if (p.done) { loadReflexManifest(); refreshReflexStatus(); }
+                });
+                window.__TAURI__.event.listen('reflex://gate', (event) => {
+                    const p = event.payload || {};
+                    alert(`The quick model was slow here (${(p.p50 || 0).toFixed(2)}s). Consider ${p.model}.`);
+                });
+            } catch (e) { /* older runtime */ }
         }
 
         // Role dropdowns list every profile name plus a "Default" entry.
@@ -1218,6 +1412,12 @@
             config.browser_eval_enabled = document.getElementById('browser_eval_enabled').checked;
             config.allow_scripts = document.getElementById('allow_scripts').checked;
             config.reflex_rules_enabled = document.getElementById('reflex_rules_enabled').checked;
+            config.reflex_enabled = document.getElementById('reflex_enabled').checked;
+            config.reflex_daily_cap = Number(document.getElementById('reflex_daily_cap').value) || 0;
+            config.reflex_quality = Number(document.getElementById('reflex_quality').value);
+            config.reflex_model = document.getElementById('reflex_model').value;
+            config.roles = config.roles || {};
+            config.roles.thinker = document.getElementById('reflex_thinker').value;
             config.web_tools_enabled = document.getElementById('web_tools_enabled').checked;
             config.searxng_url = document.getElementById('searxng_url').value.trim();
             updateConfigFieldFromInputs();
@@ -1564,6 +1764,7 @@
 
         loadPresets();
 
+        wireReflex();
         loadConfig().then(loadVoices);
         refreshPermissions();
     </script>

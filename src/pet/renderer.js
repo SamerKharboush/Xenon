@@ -93,6 +93,15 @@ class Renderer {
             this.bubble.hide();
         });
 
+        // Escalation badge (issue #7): show "↑ thinker", no pet-state change.
+        listen('pet-escalated', () => {
+            if (this.bubble) this.bubble.setEscalated(true);
+        });
+
+        listen('pet-speech', (event) => {
+            this.bubble.show(event.payload, BUBBLE_COLORS.speech, 0);
+        });
+
         listen('typed-message-open', () => this.showTypedInput());
 
         listen('audio-level', (event) => {

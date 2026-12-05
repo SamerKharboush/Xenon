@@ -265,6 +265,9 @@ pub struct Agent {
     /// Escalation "thinker" chain (reflex tier T2). `None` = use the agent
     /// provider (ADR-0003 fallback).
     thinker: Option<Arc<dyn Provider>>,
+    /// Tauri app handle, for UI updates from inside the turn (escalation badge).
+    /// `None` in tests and the headless runner.
+    app: Option<tauri::AppHandle>,
 }
 
 impl Agent {
@@ -317,6 +320,7 @@ impl Agent {
             vision_notice: AtomicBool::new(false),
             notes,
             thinker: None,
+            app: None,
         }
     }
 
@@ -329,6 +333,17 @@ impl Agent {
     /// The escalation "thinker" provider, if attached.
     pub fn thinker_provider(&self) -> Option<&Arc<dyn Provider>> {
         self.thinker.as_ref()
+    }
+
+    /// Attach the Tauri app handle (escalation badge updates). `None` = headless.
+    pub fn with_app(mut self, app: Option<tauri::AppHandle>) -> Self {
+        self.app = app;
+        self
+    }
+
+    /// The Tauri app handle, if attached.
+    pub fn app(&self) -> Option<&tauri::AppHandle> {
+        self.app.as_ref()
     }
 
     fn aborted(&self) -> bool {

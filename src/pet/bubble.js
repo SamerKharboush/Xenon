@@ -8,6 +8,12 @@ export class Bubble {
         this.shownAt = 0;
         this.hideAfter = 0;
         this.popStart = -1;
+        this.escalated = false; // issue #7: show "↑ thinker" tag
+    }
+
+    /** Show/clear the escalation tag (no pet-state change). */
+    setEscalated(on) {
+        this.escalated = !!on;
     }
 
     show(text, tint = null, durationMs = 0) {
@@ -17,6 +23,7 @@ export class Bubble {
         this.shownAt = performance.now();
         this.hideAfter = durationMs;
         this.popStart = this.shownAt;
+        this.escalated = false; // tag applies to the next speech after escalation
     }
 
     hide() {
@@ -99,6 +106,19 @@ export class Bubble {
             const lx = bubbleX + padding;
             const ly = bubbleY + padding + i * lineHeight;
             ctx.fillText(lines[i], lx, ly);
+        }
+        // Escalation badge (issue #7): "↑ thinker", no pet-state change.
+        if (this.escalated) {
+            const tag = '↑ thinker';
+            ctx.font = '10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+            const tw = ctx.measureText(tag).width + 8;
+            const tx = bubbleX + bubbleW - tw - 4;
+            const ty = bubbleY + 4;
+            ctx.fillStyle = ACCENT;
+            roundRect(ctx, tx, ty, tw, 13, 6);
+            ctx.fill();
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(tag, tx + 4, ty + 1);
         }
         ctx.restore();
     }

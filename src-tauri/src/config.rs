@@ -503,6 +503,25 @@ pub struct XenonConfig {
     /// Model ids whose licence the user has accepted.
     #[serde(default)]
     pub reflex_licence_accepted: Vec<String>,
+    /// Escalations allowed per local day (0 = unlimited).
+    #[serde(default = "default_reflex_daily_cap")]
+    pub reflex_daily_cap: u32,
+    /// Speed (0) .. quality (1). Maps to `reflex_confidence` 0.3..0.8 and the
+    /// E5 word limit 35..15 (mapping lives in `reflex.rs`).
+    #[serde(default = "default_reflex_quality")]
+    pub reflex_quality: f32,
+    /// Local day (YYYY-MM-DD) the escalation counter belongs to.
+    #[serde(default)]
+    pub reflex_escalation_day: String,
+    /// Escalations recorded for `reflex_escalation_day`.
+    #[serde(default)]
+    pub reflex_escalation_count: u32,
+    /// §7 latency-gate p50 (seconds) per CPU profile name.
+    #[serde(default)]
+    pub reflex_gate_results: std::collections::BTreeMap<String, f64>,
+    /// "Fast local brain" onboarding step finished (or skipped).
+    #[serde(default)]
+    pub reflex_onboarding_done: bool,
     // --- voice ---
     /// Wake phrase. Empty means the built-in default: "hey {pet_name}", which
     /// live-updates when the pet is renamed. A non-empty value is treated as
@@ -565,6 +584,14 @@ fn default_reflex_confidence() -> f32 {
     0.5
 }
 
+fn default_reflex_daily_cap() -> u32 {
+    200
+}
+
+fn default_reflex_quality() -> f32 {
+    0.5
+}
+
 fn default_true() -> bool {
     true
 }
@@ -616,6 +643,16 @@ fn default_tts_unload_minutes() -> u64 {
 }
 fn default_max_steps() -> usize {
     15
+}
+
+/// Day rollover for the escalation counter: a stored day that is not *today*
+/// means the count restarts at 0.
+fn rollover(day: &str, count: u32, today: &str) -> u32 {
+    if day == today {
+        count
+    } else {
+        0
+    }
 }
 
 impl Default for XenonConfig {
@@ -674,6 +711,12 @@ impl Default for XenonConfig {
             reflex_model: String::new(),
             reflex_confidence: default_reflex_confidence(),
             reflex_licence_accepted: Vec::new(),
+            reflex_daily_cap: default_reflex_daily_cap(),
+            reflex_quality: default_reflex_quality(),
+            reflex_escalation_day: String::new(),
+            reflex_escalation_count: 0,
+            reflex_gate_results: std::collections::BTreeMap::new(),
+            reflex_onboarding_done: false,
         }
     }
 }
@@ -862,6 +905,30 @@ impl XenonConfig {
                 Err(e.to_string())
             }
         }
+    }
+
+    /// Local calendar day (`YYYY-MM-DD`) for the escalation budget.
+    pub fn local_day() -> String {
+        chrono::Local::now().format("%Y-%m-%d").to_string()
+    }
+
+    /// Escalation count for *today*, rolling the counter over when the stored
+    /// day is not today. Pure apart from reading the clock via *today*.
+    pub fn escalations_today(&self, today: &str) -> u32 {
+        rollover(&self.reflex_escalation_day, self.reflex_escalation_count, today)
+    }
+
+    /// True when the daily escalation cap is reached (cap 0 = unlimited).
+    pub fn cap_reached(&self, today: &str) -> bool {
+        let cap = self.reflex_daily_cap;
+        cap > 0 && Self::escalations_today(self, today) >= cap
+    }
+
+    /// Record one escalation for *today* (day rollover included).
+    pub fn record_escalation(&mut self, today: &str) {
+        let n = Self::escalations_today(self, today);
+        self.reflex_escalation_day = today.to_string();
+        self.reflex_escalation_count = n + 1;
     }
 
     /// Backfill fields that are empty on first load: flat provider config
@@ -1330,6 +1397,34 @@ mod tests {
     fn test_default_name_is_xenon() {
         assert_eq!(XenonConfig::default().pet_name, "Xenon");
         assert_eq!(XenonConfig::default().wake_word, "Xenon");
+    }
+
+    #[test]
+    fn test_escalation_budget_rollover_and_cap() {
+        // rollover resets the count when the day changes.
+        assert_eq!(rollover("2026-12-04", 5, "2026-12-05"), 0);
+        assert_eq!(rollover("2026-12-05", 5, "2026-12-05"), 5);
+        assert_eq!(rollover("", 9, "2026-12-05"), 0);
+
+        let mut cfg = XenonConfig { reflex_daily_cap: 2, ..Default::default() };
+        let today = "2026-12-05";
+        assert_eq!(cfg.escalations_today(today), 0);
+        assert!(!cfg.cap_reached(today));
+
+        cfg.record_escalation(today);
+        cfg.record_escalation(today);
+        assert_eq!(cfg.escalations_today(today), 2);
+        assert!(cfg.cap_reached(today), "cap 2 reached after 2");
+
+        // A new day rolls the counter over.
+        assert_eq!(cfg.escalations_today("2026-12-06"), 0);
+        assert!(!cfg.cap_reached("2026-12-06"));
+
+        // cap 0 = unlimited.
+        cfg.reflex_daily_cap = 0;
+        cfg.record_escalation(today);
+        cfg.record_escalation(today);
+        assert!(!cfg.cap_reached(today));
     }
 
     /// The three Performance toggles default to on (budget-meeting config).

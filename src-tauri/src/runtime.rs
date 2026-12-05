@@ -11,6 +11,7 @@ use crate::events::{AgentAction, AudioEvent, PetState};
 use crate::provider::{FallbackProvider, OpenAICompatProvider, Provider};
 use crate::tools;
 use crate::tts::Tts;
+use crate::ui::ArcRwLockConfig;
 
 /// Build the agent used by both the pet runtime and the headless task runner.
 /// Each role gets its assigned profile first, then the remaining profiles as
@@ -92,7 +93,7 @@ fn build_agent_inner(
         None
     };
     let ctx = tools::ToolContext {
-        app,
+        app: app.clone(),
         provider: Some(vision_provider),
         vision_model: vision.effective_vision_model().to_string(),
         vision_temperature: vision.resolve_temperature(0.0),
@@ -113,6 +114,7 @@ fn build_agent_inner(
         notes,
     )
     .with_thinker_provider(thinker_provider)
+    .with_app(app)
 }
 
 /// How a turn was handled: by the LLM agent, a Tier 0 quick action, or abort.
@@ -133,12 +135,15 @@ pub async fn run_turn(
     reflex_rules: bool,
     abort: &Arc<AtomicBool>,
 ) -> anyhow::Result<ReflexOutcome> {
-    run_turn_full(agent, None, None, text, emit, reflex_rules, abort).await
+    run_turn_full(agent, None, None, text, emit, reflex_rules, abort, None).await
 }
 
 /// Like [`run_turn`], but also runs the Tier 1 reflex model (spec §4.4) when
 /// *engine* is `Some` and Running and `reflex_enabled` is on. On escalation the
 /// turn continues on *thinker* (the thinker role chain; falls back to *agent*).
+/// *shared* is the live config (daily escalation budget + badge); `None` in
+/// tests, where the budget is not persisted.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_turn_full(
     agent: &Agent,
     thinker: Option<&Agent>,
@@ -147,6 +152,7 @@ pub async fn run_turn_full(
     emit: &Sender<AgentAction>,
     reflex_rules: bool,
     abort: &Arc<AtomicBool>,
+    shared: Option<&ArcRwLockConfig>,
 ) -> anyhow::Result<ReflexOutcome> {
     if reflex_rules {
         if let Some(hit) = crate::intent::match_intent(text) {
@@ -191,6 +197,16 @@ pub async fn run_turn_full(
     if let Some(mgr) = engine {
         let cfg = agent.config();
         if cfg.reflex_enabled && matches!(mgr.status(), crate::engine::Status::Running { .. }) {
+            // Cheap lexical precheck (issue #7 perf): escalate before the T1
+            // call when E5/E6 already trip on the text alone.
+            if let Some(reason) = crate::reflex::precheck(text, cfg) {
+                let r = reason.as_str();
+                let esc = Escalation {
+                    reason: r.to_string(),
+                    handoff: format!("escalated: {r}"),
+                };
+                return escalate(agent, thinker, esc, text, emit, shared).await;
+            }
             match reflex_turn(agent, mgr, text, emit, abort).await {
                 Ok(ReflexResult::Accepted(ack)) => {
                     let _ = emit.send(AgentAction::Speak(ack)).await;
@@ -198,7 +214,7 @@ pub async fn run_turn_full(
                     return Ok(ReflexOutcome::Quick);
                 }
                 Ok(ReflexResult::Escalated(esc)) => {
-                    return escalate(agent, thinker, esc, text, emit).await;
+                    return escalate(agent, thinker, esc, text, emit, shared).await;
                 }
                 Err(e) => {
                     log::info!("reflex tier failed ({e}); going straight to the agent");
@@ -228,13 +244,35 @@ enum ReflexResult {
 }
 
 /// Continue an escalated turn on the thinker chain (falls back to the agent).
+///
+/// The daily cap (spec §4.5) is checked first: when it is reached the turn does
+/// NOT escalate — Xenon says so and stays on T1/T0.
+#[allow(clippy::too_many_arguments)]
 async fn escalate(
     agent: &Agent,
     thinker: Option<&Agent>,
     esc: Escalation,
     text: &str,
     emit: &Sender<AgentAction>,
+    shared: Option<&ArcRwLockConfig>,
 ) -> anyhow::Result<ReflexOutcome> {
+    let today = XenonConfig::local_day();
+    if let Some(cfg) = shared {
+        let (count, cap) = {
+            let mut w = cfg.write().await;
+            if w.cap_reached(&today) {
+                drop(w);
+                let _ = emit.send(AgentAction::Speak(crate::reflex::CAP_MESSAGE.to_string())).await;
+                let _ = emit.send(AgentAction::TurnFinished).await;
+                return Ok(ReflexOutcome::Quick);
+            }
+            w.record_escalation(&today);
+            let pair = (w.reflex_escalation_count, w.reflex_daily_cap);
+            let _ = w.save();
+            pair
+        };
+        crate::ui::update_escalation_badge(agent.app(), count, cap);
+    }
     let _ = emit
         .send(AgentAction::Escalated { reason: esc.reason.clone() })
         .await;
@@ -477,7 +515,7 @@ impl Runtime {
             let Some(profile) = engine.profile().await else {
                 continue;
             };
-            let cfg = config.read().await;
+            let cfg = config.read().await.clone();
             if !cfg.reflex_enabled {
                 continue;
             }
@@ -485,6 +523,41 @@ impl Runtime {
             let model_id = engine::selected_model(Some(&cfg)).id;
             let provider = crate::reflex::provider(&profile);
             crate::reflex::warmup(&*provider, &profile.model, &model_id, agent.tools()).await;
+
+            // Latency gate (spec §7): 5 warm calls, p50; slow LFM3 on a gated
+            // profile switches to Qwen3-0.6B when installed, else offers it.
+            if let Some((action, p)) =
+                crate::gate::run(&engine, &cfg, agent.tools()).await
+            {
+                let profile_name = crate::engine::detect().name().to_string();
+                let mut w = config.write().await;
+                w.reflex_gate_results.insert(profile_name, p);
+                match action {
+                    crate::gate::Action::Keep => {}
+                    crate::gate::Action::Switch(id) => {
+                        w.reflex_model = id.clone();
+                        let _ = w.save();
+                        drop(w);
+                        log::info!("reflex gate: switching to {id} (p50 {p:.2}s)");
+                        engine.stop().await;
+                        if let Err(e) = engine.start().await {
+                            log::warn!("reflex gate restart failed: {e}");
+                        }
+                        continue;
+                    }
+                    crate::gate::Action::Offer(id) => {
+                        let _ = w.save();
+                        drop(w);
+                        log::info!("reflex gate: offering {id} (p50 {p:.2}s)");
+                        if let Some(app) = &app {
+                            let _ = app.emit(
+                                "reflex://gate",
+                                serde_json::json!({ "model": id, "p50": p }),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -550,6 +623,13 @@ impl Runtime {
                 let _ = tts.speak(text);
                 if let Some(app) = &app {
                     let _ = app.emit("pet-speech", text.as_str());
+                }
+            }
+
+            // Escalation badge (issue #7): tell the pet bubble to show "↑ thinker".
+            if let AgentAction::Escalated { reason } = &action {
+                if let Some(app) = &app {
+                    let _ = app.emit("pet-escalated", reason.as_str());
                 }
             }
         }
@@ -619,7 +699,7 @@ impl Runtime {
                         continue;
                     }
                     abort.store(false, Ordering::SeqCst);
-                    let _ = run_turn_full(&agent, None, engine.as_deref(), &utterance.text, &action_tx, reflex_rules, &abort)
+                    let _ = run_turn_full(&agent, None, engine.as_deref(), &utterance.text, &action_tx, reflex_rules, &abort, Some(&config))
                         .await;
                 }
                 AudioEvent::Wake { text } => {
@@ -642,6 +722,7 @@ impl Runtime {
                             &action_tx,
                             reflex_rules,
                             &abort,
+                            Some(&config),
                         )
                         .await;
                     }
@@ -654,7 +735,7 @@ impl Runtime {
                     );
                     drop(cfg);
                     abort.store(false, Ordering::SeqCst);
-                    let _ = run_turn_full(&agent, None, engine.as_deref(), &greeting, &action_tx, reflex_rules, &abort).await;
+                    let _ = run_turn_full(&agent, None, engine.as_deref(), &greeting, &action_tx, reflex_rules, &abort, Some(&config)).await;
                 }
                 // Hotkey always wins; VAD onset is suppressed by the echo
                 // guard so the pet cannot barge itself out of Speaking.
@@ -1186,7 +1267,7 @@ mod tests {
         let (tx, rx) = async_channel::bounded(64);
         let abort = Arc::new(AtomicBool::new(false));
 
-        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort, None)
             .await
             .unwrap();
 
@@ -1213,7 +1294,7 @@ mod tests {
         let (tx, rx) = async_channel::bounded(64);
         let abort = Arc::new(AtomicBool::new(false));
 
-        let outcome = run_turn_full(&agent, None, Some(&engine), "explain rust", &tx, false, &abort)
+        let outcome = run_turn_full(&agent, None, Some(&engine), "explain rust", &tx, false, &abort, None)
             .await
             .unwrap();
 
@@ -1242,7 +1323,7 @@ mod tests {
         let (tx, _rx) = async_channel::bounded(64);
         let abort = Arc::new(AtomicBool::new(false));
 
-        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort, None)
             .await
             .unwrap();
         assert_eq!(outcome, ReflexOutcome::Agent);
@@ -1264,7 +1345,7 @@ mod tests {
         let (tx, _rx) = async_channel::bounded(64);
         let abort = Arc::new(AtomicBool::new(false));
 
-        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort, None)
             .await
             .unwrap();
         assert_eq!(outcome, ReflexOutcome::Agent);
@@ -1286,12 +1367,47 @@ mod tests {
         let (tx, _rx) = async_channel::bounded(64);
         let abort = Arc::new(AtomicBool::new(false));
 
-        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort)
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort, None)
             .await
             .unwrap();
         assert_eq!(outcome, ReflexOutcome::Agent);
         let req = last.lock().unwrap().clone().expect("thinker called on tool error");
         let text = format!("{:?}", req.messages);
         assert!(text.contains("escalated:"), "hand-off context present: {text}");
+    }
+
+    /// Daily cap reached: speak the cap message, do NOT call the thinker, stay
+    /// on the quick tier (issue #7).
+    #[tokio::test]
+    async fn reflex_daily_cap_blocks_escalation() {
+        let body = r#"{"choices":[{"message":{"content":"I think..."},"logprobs":{"content":[]}}]}"#;
+        let port = serve_openai(Box::leak(body.to_string().into_boxed_str()), 4).await;
+        let engine = crate::engine::EngineManager::test_running(port, "m.gguf").await;
+        let last = Arc::new(Mutex::new(None));
+        let agent = reflex_agent(
+            Arc::new(PanickingProvider),
+            Arc::new(CountingProvider { calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)), last_req: last.clone() }),
+            vec![Box::new(MockFrontmost)],
+        );
+        // Shared config already at the cap for today.
+        let mut cfg = XenonConfig { reflex_daily_cap: 1, ..Default::default() };
+        let today = XenonConfig::local_day();
+        cfg.record_escalation(&today);
+        let shared = Arc::new(RwLock::new(cfg));
+        let (tx, rx) = async_channel::bounded(64);
+        let abort = Arc::new(AtomicBool::new(false));
+
+        let outcome = run_turn_full(&agent, None, Some(&engine), "open Safari", &tx, false, &abort, Some(&shared))
+            .await
+            .unwrap();
+        // Stays quick (cap message spoken), thinker never called.
+        assert_eq!(outcome, ReflexOutcome::Quick);
+        assert!(last.lock().unwrap().is_none(), "thinker not called at cap");
+        let actions = collect(&rx).await;
+        assert!(
+            actions.iter().any(|a| matches!(a, AgentAction::Speak(t) if t == crate::reflex::CAP_MESSAGE)),
+            "cap message spoken"
+        );
+        assert!(!actions.iter().any(|a| matches!(a, AgentAction::Escalated { .. })), "no escalation at cap");
     }
 }

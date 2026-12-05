@@ -39,6 +39,29 @@ pub const REFLEX_SET: &[&str] = &[
 pub const ESCALATE_TOOL: &str = "escalate";
 /// Reflex step budget (E7).
 pub const MAX_STEPS: usize = 2;
+/// Spoken when the daily escalation cap is reached (spec §4.5).
+pub const CAP_MESSAGE: &str =
+    "I've hit today's limit for the big model — I'll keep it quick, or raise the limit in Settings.";
+
+/// Speed (0) .. quality (1) → E3 confidence threshold 0.3..0.8.
+pub fn quality_to_confidence(q: f32) -> f32 {
+    0.3 + 0.5 * q.clamp(0.0, 1.0)
+}
+
+/// Speed (0) .. quality (1) → E5 word limit 35..15.
+pub fn quality_to_word_limit(q: f32) -> usize {
+    (35.0 - 20.0 * q.clamp(0.0, 1.0)).round() as usize
+}
+
+/// E3 threshold for *cfg* (the quality slider is the single knob).
+pub fn confidence(cfg: &XenonConfig) -> f32 {
+    quality_to_confidence(cfg.reflex_quality)
+}
+
+/// E5 word ceiling for *cfg*.
+pub fn word_limit(cfg: &XenonConfig) -> usize {
+    quality_to_word_limit(cfg.reflex_quality)
+}
 
 fn escalate_schema() -> Value {
     json!({
@@ -102,7 +125,9 @@ pub fn request(model: &str, model_id: &str, tools: &[Box<dyn Tool>], utterance: 
         tools: Some(schemas(tools)),
         stream: false,
         temperature: Some(0.0),
-        max_tokens: Some(128),
+        // Perf (issue #7): the reflex reply is one small tool call; 64 tokens
+        // is plenty and halves the worst-case generation time on the Xeon.
+        max_tokens: Some(64),
         tool_choice: Some(json!("required")),
         response_format: None,
         logprobs: Some(true),
@@ -176,7 +201,9 @@ const E5_CUES: &[&str] = &[
 /// E6 vision cues: grounding needs the VLM.
 const E6_CUES: &[&str] = &["click", "drag", "look", "see", "show me", "find the button"];
 
-/// E5 word-count ceiling.
+/// E5 word-count ceiling at the default quality (0.5). The live value comes
+/// from [`word_limit`]; kept as documentation of the default.
+#[allow(dead_code)]
 const E5_MAX_WORDS: usize = 25;
 
 /// One reflex step's outcome, as handed to [`decide`].
@@ -226,7 +253,7 @@ pub fn decide(step: &Step<'_>) -> Decision {
     // E3: low confidence over the tool-name + enum/arg tokens.
     if !resp.logprobs.is_empty() {
         if let Some(p) = min_prob(&resp.logprobs, call) {
-            if p < step.cfg.reflex_confidence {
+            if p < confidence(step.cfg) {
                 return Decision::Escalate(Reason::Unsure);
             }
         }
@@ -251,7 +278,7 @@ pub fn decide(step: &Step<'_>) -> Decision {
     }
 
     // E5: lexical cues / length / chained clauses.
-    if let Some(r) = e5(step.utterance) {
+    if let Some(r) = e5(step.utterance, step.cfg) {
         return Decision::Escalate(r);
     }
 
@@ -271,8 +298,26 @@ pub fn decide(step: &Step<'_>) -> Decision {
     Decision::Accept(call.clone())
 }
 
+/// Cheap lexical pre-check (perf, issue #7): E5/E6 cues BEFORE the reflex
+/// model is called. `Some` = escalate immediately, no T1 call.
+pub fn precheck(text: &str, cfg: &XenonConfig) -> Option<Reason> {
+    if let Some(r) = e5(text, cfg) {
+        return Some(r);
+    }
+    if e6_text(text) {
+        return Some(Reason::NeedsVision);
+    }
+    None
+}
+
+/// E6 text-only half: vision verbs (the `type_text`-with-target half needs the
+/// chosen tool and stays in `decide`).
+fn e6_text(text: &str) -> bool {
+    let norm = crate::voice::normalize_text(text);
+    E6_CUES.iter().any(|c| contains_phrase(&norm, c))
+}
+
 /// E8: does the utterance contain a cue that matches *tool*? Word-boundary,
-/// case-insensitive. `remember`/`done`/`wait`/`list_windows`/`frontmost_app`
 /// are always allowed (no lexical cue needed).
 fn e8(utterance: &str, tool: &str) -> bool {
     let u = utterance.to_ascii_lowercase();
@@ -338,10 +383,10 @@ fn collect_strings(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn e5(text: &str) -> Option<Reason> {
+fn e5(text: &str, cfg: &XenonConfig) -> Option<Reason> {
     let norm = crate::voice::normalize_text(text);
     let words: Vec<&str> = norm.split_whitespace().collect();
-    if words.len() > E5_MAX_WORDS {
+    if words.len() > word_limit(cfg) {
         return Some(Reason::MultiStep);
     }
     if text.contains(',') || text.contains(';') {
@@ -445,7 +490,7 @@ mod tests {
     use crate::provider::ChatResponse;
 
     fn cfg(conf: f32) -> XenonConfig {
-        XenonConfig { reflex_confidence: conf, ..Default::default() }
+        XenonConfig { reflex_confidence: conf, reflex_quality: ((conf - 0.3) / 0.5).clamp(0.0, 1.0), ..Default::default() }
     }
 
     fn resp(call: Option<ToolCall>, logprobs: Vec<TokenLogprob>) -> ChatResponse {
@@ -708,6 +753,38 @@ mod tests {
         // remember always ok.
         let rr = resp(Some(call("remember", json!({"text": "x"}))), vec![]);
         assert!(matches!(decide(&step("remember this", &rr, 1, &c)), Decision::Accept(_)));
+    }
+
+    #[test]
+    fn quality_maps_confidence_and_word_limit() {
+        assert!((quality_to_confidence(0.0) - 0.3).abs() < 1e-6);
+        assert!((quality_to_confidence(1.0) - 0.8).abs() < 1e-6);
+        assert!((quality_to_confidence(0.5) - 0.55).abs() < 1e-6);
+        assert_eq!(quality_to_word_limit(0.0), 35);
+        assert_eq!(quality_to_word_limit(1.0), 15);
+        assert_eq!(quality_to_word_limit(0.5), 25);
+        assert!((quality_to_confidence(2.0) - 0.8).abs() < 1e-6);
+        assert_eq!(quality_to_word_limit(-1.0), 35);
+    }
+
+    #[test]
+    fn e5_word_limit_follows_quality() {
+        let r = resp(Some(call("open", json!({"app_or_file_or_url": "Safari"}))), vec![]);
+        let text = "open ".to_string() + &"word ".repeat(19);
+        let fast = XenonConfig { reflex_quality: 0.0, ..Default::default() };
+        let slow = XenonConfig { reflex_quality: 1.0, ..Default::default() };
+        assert!(matches!(decide(&step(&text, &r, 1, &fast)), Decision::Accept(_)));
+        assert_eq!(decide(&step(&text, &r, 1, &slow)), Decision::Escalate(Reason::MultiStep));
+    }
+
+    #[test]
+    fn precheck_catches_lexical_escalations_without_a_call() {
+        let c = cfg(0.5);
+        assert_eq!(precheck("what is the capital of France", &c), Some(Reason::Knowledge));
+        assert_eq!(precheck("click the blue button", &c), Some(Reason::NeedsVision));
+        assert_eq!(precheck("open Safari and then close it", &c), Some(Reason::MultiStep));
+        assert_eq!(precheck("open Safari", &c), None);
+        assert_eq!(precheck("scroll down", &c), None);
     }
 
     struct NamedStub(&'static str);

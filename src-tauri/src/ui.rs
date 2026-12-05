@@ -322,6 +322,15 @@ pub fn setup_window(window: &WebviewWindow) -> Result<()> {
 /// without a long generic parameter.
 pub type ArcRwLockConfig = std::sync::Arc<RwLock<XenonConfig>>;
 
+/// Update the tray tooltip (issue #7). No-op without an app handle.
+pub fn update_escalation_badge(app: Option<&tauri::AppHandle>, count: u32, cap: u32) {
+    let Some(app) = app else { return };
+    let label = format!("Escalations today: {count}/{cap}");
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(format!("Xenon — {label}")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

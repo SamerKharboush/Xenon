@@ -1090,6 +1090,81 @@ pub async fn reflex_stop(mgr: tauri::State<'_, Arc<EngineManager>>) -> Result<()
     Ok(())
 }
 
+/// Model picker data for Settings / onboarding (spec §4.5).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub licence: String,
+    pub licence_url: String,
+    pub requires_accept: bool,
+    pub default: bool,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ManifestInfo {
+    pub cpu_profile: String,
+    pub engine_tag: String,
+    pub engine_installed: bool,
+    pub gate_required: bool,
+    pub models: Vec<ModelInfo>,
+}
+
+#[tauri::command]
+pub async fn reflex_manifest() -> ManifestInfo {
+    let man = manifest();
+    let dir = models_dir();
+    ManifestInfo {
+        cpu_profile: detect().name().to_string(),
+        engine_tag: man.engine.tag.clone(),
+        engine_installed: installed_engine().is_some(),
+        gate_required: gate_required(),
+        models: man
+            .models
+            .iter()
+            .map(|m| ModelInfo {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                size: m.size,
+                licence: m.licence.clone(),
+                licence_url: m.licence_url.clone(),
+                requires_accept: m.requires_accept,
+                default: m.default,
+                installed: dir.join(&m.file).exists(),
+            })
+            .collect(),
+    }
+}
+
+/// True when *url* is an https huggingface.co page (the only hosts the
+/// manifest's `licence_url` values may point at).
+fn licence_url_allowed(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|u| {
+            u.scheme() == "https"
+                && u.host_str() == Some("huggingface.co")
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+        .unwrap_or(false)
+}
+
+/// Open a reflex model's licence page. Allow-listed to huggingface.co hosts
+/// only — the manifest is the single source of these URLs.
+#[tauri::command]
+pub fn reflex_open_licence(url: String) -> Result<(), String> {
+    if !licence_url_allowed(&url) {
+        return Err("refusing to open a non-Hugging Face licence URL".to_string());
+    }
+    std::process::Command::new("open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -1107,6 +1182,19 @@ mod tests {
         assert_eq!(CpuProfile::Apple.pack_arch(), "arm64");
         assert_eq!(CpuProfile::X86Avx.pack_arch(), "x86_64");
         assert_eq!(CpuProfile::X86Avx2.name(), "x86-avx2");
+    }
+
+    #[test]
+    fn licence_url_allowlist_huggingface_only() {
+        assert!(licence_url_allowed("https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/LICENSE"));
+        assert!(!licence_url_allowed("http://huggingface.co/x"));
+        assert!(!licence_url_allowed("https://evil.example/huggingface.co"));
+        assert!(!licence_url_allowed("https://huggingface.co.evil.example/x"));
+        assert!(!licence_url_allowed("https://user@huggingface.co/x"));
+        assert!(!licence_url_allowed("not a url"));
+        for m in manifest().models {
+            assert!(licence_url_allowed(&m.licence_url), "{}", m.id);
+        }
     }
 
     #[test]

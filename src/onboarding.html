@@ -120,6 +120,23 @@
             </div>
         </div>
 
+        <div class="permission-card" id="reflex-card">
+            <div class="icon">⚡</div>
+            <div class="permission-body">
+                <div class="permission-title">Fast local brain <span style="font-size:12px;color:#9a8a9a;">(optional)</span></div>
+                <div class="permission-desc">Download a small on-device model that handles simple commands instantly, with no network. Skip any time; you can enable it later in Settings.</div>
+                <div class="permission-desc" id="reflex-onb-info" style="margin-top:6px;"></div>
+                <div class="permission-desc" id="reflex-onb-model" style="margin-top:4px;"></div>
+                <div class="checkbox-field" style="margin-top:8px;">
+                    <input type="checkbox" id="reflex-onb-accept">
+                    <label for="reflex-onb-accept">I accept this model's licence</label>
+                </div>
+                <span id="reflex-onb-progress" class="permission-desc"></span><br>
+                <button class="open-settings-btn" id="reflex-onb-download" onclick="reflexOnboardDownload()">Download</button>
+                <button class="open-settings-btn" onclick="reflexOnboardSkip()">Skip</button>
+            </div>
+        </div>
+
         <div class="actions">
             <button class="btn btn-secondary" onclick="checkAgain()">Check Again</button>
             <button class="btn btn-primary" id="done-btn" onclick="closeOnboarding()">Done</button>
@@ -195,9 +212,66 @@
             checkPermissions();
         }
 
+        // ---- Fast local brain (optional, spec §4.5) ---------------------------
+
+        let onbModel = null;
+
+        async function loadOnboardReflex() {
+            try {
+                const man = await invoke('reflex_manifest');
+                const cpu = document.getElementById('reflex-onb-info');
+                if (cpu) cpu.textContent = `CPU profile: ${man.cpuProfile || 'auto'}`;
+                onbModel = (man.models || []).find((m) => m.default) || (man.models || [])[0];
+                const mEl = document.getElementById('reflex-onb-model');
+                if (mEl && onbModel) {
+                    const mb = (onbModel.size / (1024 * 1024)).toFixed(0);
+                    mEl.textContent = `${onbModel.name} (~${mb} MB) · ${onbModel.licence}`;
+                }
+                const dl = document.getElementById('reflex-onb-download');
+                if (dl && onbModel && onbModel.installed) { dl.textContent = 'Installed ✓'; dl.disabled = true; }
+            } catch (e) { /* manifest not ready */ }
+        }
+
+        async function reflexOnboardDownload() {
+            if (!onbModel) return;
+            if (onbModel.requiresAccept && !document.getElementById('reflex-onb-accept').checked) {
+                alert('Please accept the licence first.');
+                return;
+            }
+            const dl = document.getElementById('reflex-onb-download');
+            if (dl) { dl.disabled = true; dl.textContent = 'Downloading…'; }
+            try {
+                await invoke('reflex_install', { modelId: onbModel.id, acceptLicence: true });
+                await markReflexOnboardDone(true);
+                const el = document.getElementById('reflex-onb-progress');
+                if (el) el.textContent = 'Ready.';
+            } catch (e) {
+                const el = document.getElementById('reflex-onb-progress');
+                if (el) el.textContent = 'Download failed: ' + e;
+                if (dl) { dl.disabled = false; dl.textContent = 'Download'; }
+            }
+        }
+
+        async function reflexOnboardSkip() {
+            await markReflexOnboardDone(false);
+            closeOnboarding();
+        }
+
+        async function markReflexOnboardDone(enabled) {
+            try {
+                const cfg = await invoke('get_config');
+                cfg.reflex_onboarding_done = true;
+                if (enabled !== undefined) cfg.reflex_enabled = enabled;
+                await invoke('update_config', { newConfig: cfg });
+            } catch (e) { /* non-blocking */ }
+        }
+
         function closeOnboarding() {
-            // Dismiss for this version, then close.
+            // Dismiss for this version, then close. Mark the optional reflex
+            // step done so it is not re-offered (non-blocking); leave the
+            // enabled flag untouched so a download is not undone.
             invoke('dismiss_onboarding').catch(() => {});
+            markReflexOnboardDone(undefined);
             const win = window.__TAURI__?.window?.getCurrentWindow?.();
             if (win) { win.close(); }
         }
@@ -208,6 +282,15 @@
         // Re-check every 2 s while open.
         setInterval(checkPermissions, 2000);
 
+        try {
+            window.__TAURI__.event.listen('reflex://download', (event) => {
+                const p = event.payload || {};
+                const el = document.getElementById('reflex-onb-progress');
+                if (el) el.textContent = p.done ? 'Download complete.' : `${p.what || 'Downloading'} ${Math.round(p.pct || 0)}%`;
+            });
+        } catch (e) { /* older runtime */ }
+
+        loadOnboardReflex();
         checkPermissions();
     </script>
 </body>
