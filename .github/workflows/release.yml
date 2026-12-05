@@ -58,6 +58,21 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # rust-cache keeps sherpa-onnx-sys's build-script output but prunes the
+      # prebuilt library it downloaded (target[/<triple>]/sherpa-onnx-prebuilt),
+      # so a partial cache hit fails to link. Force the build script to re-run.
+      - name: Repair sherpa-onnx prebuilt cache
+        working-directory: src-tauri
+        run: |
+          if [ -d target ]; then
+            # The prebuilt dir sits next to the profile dirs (target/ or target/<triple>/).
+            find target -type d \( -path '*/build/sherpa-onnx-sys-*' -o -path '*/.fingerprint/sherpa-onnx-sys-*' \) -prune 2>/dev/null |
+              while read -r d; do
+                root="${d%%/build/*}"; root="${root%%/.fingerprint/*}"; root="${root%/*}"
+                [ -d "$root/sherpa-onnx-prebuilt" ] || [ -d target/sherpa-onnx-prebuilt ] || rm -rf "$d"
+              done
+          fi
+
       - name: Cache tauri-cli
         id: tauri-cli-cache
         uses: actions/cache@v4
