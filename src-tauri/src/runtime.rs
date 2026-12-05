@@ -1,6 +1,7 @@
 use async_channel::{bounded, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 
@@ -207,6 +208,8 @@ pub async fn run_turn_full(
     if let Some(mgr) = engine {
         let cfg = agent.config();
         if cfg.reflex_enabled && matches!(mgr.status(), crate::engine::Status::Running { .. }) {
+            // A reflex turn resets the idle-stop timer (spec §9).
+            mgr.note_turn();
             // Cheap lexical precheck (issue #7 perf): escalate before the T1
             // call when E5/E6 already trip on the text alone.
             if let Some(reason) = crate::reflex::precheck(text, cfg) {
@@ -523,8 +526,9 @@ impl Runtime {
         let abort = self.abort.clone();
         let app = self.app.clone();
         let engine = self.engine.get().cloned();
+        let tts = self.tts.clone();
         tauri::async_runtime::spawn(async move {
-            Self::audio_loop(audio_rx, action_tx, config, state, abort, app, engine).await;
+            Self::audio_loop(audio_rx, action_tx, config, state, abort, app, engine, tts).await;
         });
 
         // Reflex warm-up: on each engine-ready, send ONE request with the real
@@ -537,6 +541,31 @@ impl Runtime {
             tauri::async_runtime::spawn(async move {
                 Self::warmup_loop(engine, config, app, abort).await;
             });
+        }
+
+        // Reflex idle-stop (spec §9): stop the sidecar after `reflex_idle_minutes`
+        // without a reflex turn; the next turn restarts it (warm-up reruns).
+        if let Some(engine) = self.engine.get() {
+            let engine = engine.clone();
+            let config = self.config.clone();
+            tauri::async_runtime::spawn(async move {
+                Self::idle_stop_loop(engine, config).await;
+            });
+        }
+    }
+
+    /// Check once a minute whether the reflex sidecar has been idle past
+    /// `reflex_idle_minutes` (0 = never) and stop it.
+    async fn idle_stop_loop(engine: Arc<EngineManager>, config: Arc<RwLock<XenonConfig>>) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let minutes = config.read().await.reflex_idle_minutes;
+            if crate::duplex::idle_stop_due(engine.last_turn(), Instant::now(), minutes)
+                && matches!(engine.status(), crate::engine::Status::Running { .. })
+            {
+                log::info!("reflex: idle > {minutes} min without a turn; stopping sidecar");
+                engine.stop().await;
+            }
         }
     }
 
@@ -709,6 +738,7 @@ impl Runtime {
 
     /// Consume `AudioEvent`s, run the agent for each utterance / greeting,
     /// and forward resulting `AgentAction`s to the presentation loop.
+    #[allow(clippy::too_many_arguments)]
     async fn audio_loop(
         audio_rx: Receiver<AudioEvent>,
         action_tx: Sender<AgentAction>,
@@ -717,6 +747,7 @@ impl Runtime {
         abort: Arc<AtomicBool>,
         app: Option<AppHandle>,
         engine: Option<Arc<EngineManager>>,
+        tts: Arc<Tts>,
     ) {
         while let Ok(event) = audio_rx.recv().await {
             // Rebuild per turn so config changes (rules, tools, thinker chain)
@@ -739,8 +770,30 @@ impl Runtime {
                         continue;
                     }
                     abort.store(false, Ordering::SeqCst);
-                    let _ = run_turn_full(&agent, None, engine.as_deref(), &utterance.text, &action_tx, reflex_rules, &abort, Some(&config))
+                    // Restart the reflex sidecar if the idle-stop (spec §9)
+                    // stopped it; warm-up reruns on the engine-ready event.
+                    if cfg.reflex_enabled {
+                        if let Some(engine) = &engine {
+                            let stopped =
+                                matches!(engine.status(), crate::engine::Status::Stopped);
+                            if stopped && crate::engine::installed_engine().is_some() {
+                                let engine = engine.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(e) = engine.start().await {
+                                        log::warn!("reflex: restart after idle failed: {e}");
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    // Backchannel filler (spec §6): one short cached filler if
+                    // the turn produces no audio 1.2 s after end of speech.
+                    // Disarmed when the turn ends (T0/reflex turns finish fast).
+                    let (backchannel, turn_tx) =
+                        Backchannel::arm(tts.clone(), cfg.voice_backchannel && cfg.tts_enabled, action_tx.clone());
+                    let _ = run_turn_full(&agent, None, engine.as_deref(), &utterance.text, &turn_tx, reflex_rules, &abort, Some(&config))
                         .await;
+                    backchannel.disarm();
                 }
                 AudioEvent::Wake { text } => {
                     // Wake fires before any command transcript; play the short
@@ -819,6 +872,11 @@ impl Runtime {
         guarded && matches!(*state.read().await, PetState::Speaking)
     }
 
+    /// Shared TTS handle (audio worker wires the VPIO AEC sink through it).
+    pub fn tts_handle(&self) -> Arc<Tts> {
+        self.tts.clone()
+    }
+
     /// Clone of the audio channel, so Tauri commands can inject utterances
     /// (pet taps, text input, wake word) without owning the Runtime.
     pub fn audio_sender(&self) -> Sender<AudioEvent> {
@@ -843,6 +901,58 @@ impl Runtime {
     /// Performance toggle off: load the TTS model at startup.
     pub fn preload_tts(&self) {
         self.tts.preload();
+    }
+}
+
+/// Backchannel filler (spec §6): a slow thinker turn gets one short cached
+/// filler. `arm` spawns the 1.2 s timer and returns a forwarding sender that
+/// records whether the turn produced audio; `disarm` cancels. Turns that
+/// finish quickly (T0/reflex) are disarmed before the timer fires. No new
+/// Pet State.
+struct Backchannel {
+    cancel: Arc<AtomicBool>,
+}
+
+impl Backchannel {
+    fn arm(
+        tts: Arc<Tts>,
+        enabled: bool,
+        out: Sender<AgentAction>,
+    ) -> (Backchannel, Sender<AgentAction>) {
+        let cancel = Arc::new(AtomicBool::new(!enabled));
+        let got_audio = Arc::new(AtomicBool::new(false));
+        if enabled {
+            let cancel = cancel.clone();
+            let got_audio = got_audio.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(crate::duplex::BACKCHANNEL_DELAY).await;
+                if !cancel.load(Ordering::Relaxed) && !got_audio.load(Ordering::Relaxed) {
+                    log::info!("backchannel: speaking filler");
+                    tts.speak_filler();
+                }
+            });
+        }
+        // Forwarding channel: every turn action passes through, `Speak` sets
+        // got_audio so the filler never talks over the reply.
+        let (turn_tx, turn_rx) = async_channel::bounded::<AgentAction>(32);
+        {
+            let got_audio = got_audio.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(action) = turn_rx.recv().await {
+                    if matches!(action, AgentAction::Speak(_)) {
+                        got_audio.store(true, Ordering::Relaxed);
+                    }
+                    if out.send(action).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        (Backchannel { cancel }, turn_tx)
+    }
+
+    fn disarm(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 

@@ -577,6 +577,24 @@ pub struct XenonConfig {
     /// macOS system voice for the `say` fallback (empty = system default).
     #[serde(default)]
     pub system_voice: String,
+    // --- duplex voice (local-pack.md §6, issue #14) ---
+    /// Echo cancellation for the open mic: capture through macOS
+    /// VoiceProcessingIO (hardware AEC) when available. Falls back to plain
+    /// cpal capture (no AEC) when VPIO cannot initialise.
+    #[serde(default = "default_true")]
+    pub voice_aec: bool,
+    /// VAD speech must last this long (ms) while Speaking before barge-in
+    /// stops the TTS (spec §6: 250 ms).
+    #[serde(default = "default_barge_in_ms")]
+    pub voice_barge_in_ms: u32,
+    /// Speak one short cached filler ("mm, one sec") when a thinker turn has
+    /// produced no audio 1.2 s after end of speech (spec §6).
+    #[serde(default = "default_true")]
+    pub voice_backchannel: bool,
+    /// Stop the reflex sidecar after this many minutes without a reflex turn
+    /// (spec §9; 0 = never). Restarts transparently on the next turn.
+    #[serde(default = "default_reflex_idle_minutes")]
+    pub reflex_idle_minutes: u64,
     // --- tools ---
     /// MCP servers the user enabled. Empty = built-in tools only.
     #[serde(default)]
@@ -631,6 +649,14 @@ fn default_reflex_quality() -> f32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_barge_in_ms() -> u32 {
+    250
+}
+
+fn default_reflex_idle_minutes() -> u64 {
+    15
 }
 
 fn default_listen_mode() -> String {
@@ -739,6 +765,10 @@ impl Default for XenonConfig {
             click_to_talk: true,
             wake_model_path: default_wake_model_path(),
             system_voice: String::new(),
+            voice_aec: true,
+            voice_barge_in_ms: default_barge_in_ms(),
+            voice_backchannel: true,
+            reflex_idle_minutes: default_reflex_idle_minutes(),
             mcp_servers: Vec::new(),
             mcp_start_at_launch: false,
             max_mcp_tools: default_max_mcp_tools(),

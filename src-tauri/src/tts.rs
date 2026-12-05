@@ -55,6 +55,9 @@ enum TtsCommand {
     /// Performance toggle off: load the neural model now instead of at the
     /// first sentence.
     Preload,
+    /// Backchannel filler (duplex.rs): play the pre-synthesised cached
+    /// filler, synthesising it on the spot only if Preload never ran.
+    Filler,
 }
 
 /// FIFO of sentences waiting to be synthesized. Kept separate so ordering
@@ -186,6 +189,11 @@ pub struct Tts {
     busy: Arc<AtomicBool>,
     playback: Pb,
     app: Arc<OnceLock<AppHandle>>,
+    /// macOS only: when VPIO capture is active, TTS renders through this
+    /// sink so VoiceProcessingIO can cancel its echo in the mic (AEC
+    /// reference). `stop()` clears it — barge-in silence in one quantum.
+    #[cfg(target_os = "macos")]
+    vpio_sink: Mutex<Option<Arc<crate::vpio_out::SharedRingSink>>>,
 }
 
 impl Default for Tts {
@@ -207,7 +215,16 @@ impl Tts {
                 rate: 48_000,
             })),
             app: Arc::new(OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            vpio_sink: Mutex::new(None),
         }
+    }
+
+    /// macOS: route TTS playback through the VPIO unit's output element
+    /// (AEC reference). Called by the audio worker when VPIO capture opens.
+    #[cfg(target_os = "macos")]
+    pub fn set_vpio_sink(&self, sink: Option<Arc<crate::vpio_out::SharedRingSink>>) {
+        *self.vpio_sink.lock().unwrap() = sink;
     }
 
     /// Called once from Runtime::attach_app so the worker can emit
@@ -294,9 +311,31 @@ impl Tts {
             pb.samples.clear();
             pb.cursor = 0;
         }
+        // Barge-in via VPIO: clear the sink ring now (render callback goes
+        // silent within one quantum, well under the 150 ms budget).
+        #[cfg(target_os = "macos")]
+        if let Some(sink) = self.vpio_sink.lock().unwrap().as_ref() {
+            sink.clear();
+        }
         if let Some(tx) = self.cmd_tx.lock().unwrap().as_ref() {
             let _ = tx.send(TtsCommand::Stop);
         }
+    }
+
+    /// Backchannel filler (spec §6): play the short cached filler once. The
+    /// worker pre-synthesises it at Preload, so this costs no synthesis time.
+    /// Never blocks.
+    pub fn speak_filler(&self) {
+        if !self
+            .config
+            .try_read()
+            .map(|c| c.tts_enabled && c.voice_backchannel)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.busy.store(true, Ordering::SeqCst);
+        let _ = self.sender().send(TtsCommand::Filler);
     }
 
     /// True while the queue is non-empty or audio is still playing. Runtime
@@ -314,10 +353,18 @@ impl Tts {
             let busy = self.busy.clone();
             let pb = self.playback.clone();
             let app = self.app.clone();
+            #[cfg(target_os = "macos")]
+            let vpio_sink = self
+                .vpio_sink
+                .lock()
+                .unwrap()
+                .clone();
+            #[cfg(not(target_os = "macos"))]
+            let vpio_sink = None;
             std::thread::Builder::new()
                 .name("xenon-tts".into())
                 .spawn(move || {
-                    worker(rx, worker_config, stop_flag, busy, pb, app);
+                    worker(rx, worker_config, stop_flag, busy, pb, app, vpio_sink);
                 })
                 .expect("spawn tts worker");
 
@@ -820,6 +867,10 @@ struct Worker {
     stream: Option<Stream>,
     device_rate: u32,
     notice_sent: bool,
+    /// macOS VPIO sink (AEC reference); when set, playback renders here.
+    vpio_sink: Option<Arc<crate::vpio_out::SharedRingSink>>,
+    /// Pre-synthesised backchannel filler (pcm, rate); filled at Preload.
+    filler: Option<(Vec<f32>, u32)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -830,6 +881,7 @@ fn worker(
     busy: Arc<AtomicBool>,
     playback: Pb,
     app: Arc<OnceLock<AppHandle>>,
+    vpio_sink: Option<Arc<crate::vpio_out::SharedRingSink>>,
 ) {
     let cfg = config.try_read().map(|c| c.clone()).unwrap_or_default();
     // A stop() before the first speak() leaves the flag set; clear it so the
@@ -853,6 +905,8 @@ fn worker(
         stream: None,
         device_rate: 48_000,
         notice_sent: false,
+        vpio_sink,
+        filler: None,
     };
 
     loop {
@@ -925,6 +979,30 @@ impl Worker {
             TtsCommand::Preload => {
                 if let Err(e) = self.ensure_model() {
                     log::warn!("tts: preload failed: {e:#}");
+                } else {
+                    // Pre-synthesise the backchannel filler so a slow thinker
+                    // turn can speak it with zero synthesis latency (spec §6).
+                    match self.synthesize(crate::duplex::FILLER_TEXT) {
+                        SynthOut::Neural(pcm, rate) => self.filler = Some((pcm, rate)),
+                        _ => log::warn!("tts: filler pre-synthesis unavailable"),
+                    }
+                }
+            }
+            TtsCommand::Filler => {
+                if self.stop_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                let cached = self.filler.clone();
+                match cached {
+                    Some((pcm, rate)) => self.start_playback(&pcm, rate),
+                    None => match self.synthesize(crate::duplex::FILLER_TEXT) {
+                        SynthOut::Neural(pcm, rate) => {
+                            self.filler = Some((pcm.clone(), rate));
+                            self.start_playback(&pcm, rate);
+                        }
+                        SynthOut::Say(text) => self.run_say(&text),
+                        SynthOut::Skip => {}
+                    },
                 }
             }
         }
@@ -940,6 +1018,9 @@ impl Worker {
         let mut pb = self.playback.lock().unwrap();
         pb.samples.clear();
         pb.cursor = 0;
+        if let Some(sink) = &self.vpio_sink {
+            sink.clear();
+        }
     }
 
     /// Wait for the current sentence to finish playing. Polls the cursor so
@@ -949,6 +1030,9 @@ impl Worker {
         loop {
             if self.stop_flag.load(Ordering::SeqCst) {
                 self.stop_playback();
+                if let Some(sink) = &self.vpio_sink {
+                    sink.clear();
+                }
                 return;
             }
             let active = {
@@ -959,7 +1043,9 @@ impl Worker {
                 }
                 pb.is_playing()
             };
-            if !active {
+            // VPIO path: playback drains from the sink ring, not the cursor.
+            let sink_busy = self.vpio_sink.as_ref().is_some_and(|s| !s.is_empty());
+            if !active && !sink_busy {
                 return;
             }
             std::thread::sleep(POLL);
@@ -1086,9 +1172,19 @@ impl Worker {
     }
 
     /// Resample with the Audio Pipeline's shared resampler, then hand the
-    /// buffer to the cpal callback.
+    /// buffer to the cpal callback (or the VPIO render callback when AEC
+    /// capture is active — the VPIO output element IS the AEC reference).
     fn start_playback(&mut self, pcm: &[f32], source_rate: u32) {
         if source_rate == 0 || pcm.is_empty() {
+            return;
+        }
+        if let Some(sink) = &self.vpio_sink {
+            let samples = resample_linear(pcm, source_rate, sink.rate());
+            sink.push(&samples);
+            let mut pb = self.playback.lock().unwrap();
+            pb.samples = samples;
+            pb.cursor = 0;
+            pb.rate = sink.rate();
             return;
         }
         if self.stream.is_none() {
