@@ -154,9 +154,14 @@ pub async fn run_turn_full(
     abort: &Arc<AtomicBool>,
     shared: Option<&ArcRwLockConfig>,
 ) -> anyhow::Result<ReflexOutcome> {
+    // Opt-in local routing log (spec §4.6): the guard records exactly one turn
+    // on drop, off the hot path, so every return below is logged once.
+    let log = crate::reflex_log::TurnGuard::new(agent.config(), text);
     if reflex_rules {
         if let Some(hit) = crate::intent::match_intent(text) {
             if hit.tool == crate::intent::ABORT_TOOL {
+                log.tier(crate::reflex_log::Tier::T0);
+                log.tool(&hit.tool);
                 abort.store(true, Ordering::SeqCst);
                 let _ = emit.send(AgentAction::Speak(hit.ack)).await;
                 let _ = emit.send(AgentAction::TurnFinished).await;
@@ -173,11 +178,15 @@ pub async fn run_turn_full(
             match agent.run_quick(&call, emit).await {
                 Ok(result) => {
                     let ack = quick_ack(&hit, &result);
+                    log.tier(crate::reflex_log::Tier::T0);
+                    log.tool(&hit.tool);
                     let _ = emit.send(AgentAction::Speak(ack)).await;
                     let _ = emit.send(AgentAction::TurnFinished).await;
                     return Ok(ReflexOutcome::Quick);
                 }
                 Err(err) => {
+                    log.tier(crate::reflex_log::Tier::T2);
+                    log.tool(&call.name);
                     log::info!(
                         "quick action {} failed ({err}); falling back to the agent",
                         call.name
@@ -201,6 +210,8 @@ pub async fn run_turn_full(
             // call when E5/E6 already trip on the text alone.
             if let Some(reason) = crate::reflex::precheck(text, cfg) {
                 let r = reason.as_str();
+                log.tier(crate::reflex_log::Tier::T1);
+                log.reason(r);
                 let esc = Escalation {
                     reason: r.to_string(),
                     handoff: format!("escalated: {r}"),
@@ -208,21 +219,36 @@ pub async fn run_turn_full(
                 return escalate(agent, thinker, esc, text, emit, shared).await;
             }
             match reflex_turn(agent, mgr, text, emit, abort).await {
-                Ok(ReflexResult::Accepted(ack)) => {
+                Ok(ReflexResult::Accepted(ack, tool, pmin)) => {
+                    log.tier(crate::reflex_log::Tier::T1);
+                    log.tool(&tool);
+                    if let Some(p) = pmin {
+                        log.p_min(p);
+                    }
                     let _ = emit.send(AgentAction::Speak(ack)).await;
                     let _ = emit.send(AgentAction::TurnFinished).await;
                     return Ok(ReflexOutcome::Quick);
                 }
-                Ok(ReflexResult::Escalated(esc)) => {
+                Ok(ReflexResult::Escalated(esc, tool, pmin)) => {
+                    log.tier(crate::reflex_log::Tier::T1);
+                    log.reason(&esc.reason);
+                    if let Some(t) = tool {
+                        log.tool(&t);
+                    }
+                    if let Some(p) = pmin {
+                        log.p_min(p);
+                    }
                     return escalate(agent, thinker, esc, text, emit, shared).await;
                 }
                 Err(e) => {
+                    log.tier(crate::reflex_log::Tier::T2);
                     log::info!("reflex tier failed ({e}); going straight to the agent");
                 }
             }
         }
     }
 
+    log.tier(crate::reflex_log::Tier::T2);
     agent.run_utterance(text, emit.clone()).await?;
     Ok(ReflexOutcome::Agent)
 }
@@ -237,10 +263,10 @@ struct Escalation {
 
 /// Outcome of one reflex turn.
 enum ReflexResult {
-    /// Accepted and executed; carries the templated ack.
-    Accepted(String),
-    /// Escalated; carries the hand-off for the thinker.
-    Escalated(Escalation),
+    /// Accepted and executed; carries the templated ack, the tool name and p_min.
+    Accepted(String, String, Option<f32>),
+    /// Escalated; carries the hand-off, the attempted tool and p_min.
+    Escalated(Escalation, Option<String>, Option<f32>),
 }
 
 /// Continue an escalated turn on the thinker chain (falls back to the agent).
@@ -305,6 +331,7 @@ async fn reflex_turn(
     let (resp, index) = crate::reflex::attempt(&*provider, req)
         .await
         .ok_or_else(|| anyhow::anyhow!("no reflex response"))?;
+    let pmin = crate::reflex::p_min(&resp);
 
     let mut tool_result = None;
     let mut verify = None;
@@ -321,10 +348,14 @@ async fn reflex_turn(
     // then re-decide with the result so E4 can still escalate.
     if let crate::reflex::Decision::Accept(call) = decision.clone() {
         if abort.load(Ordering::SeqCst) {
-            return Ok(ReflexResult::Escalated(Escalation {
-                reason: "unsure".to_string(),
-                handoff: "escalated: unsure".to_string(),
-            }));
+            return Ok(ReflexResult::Escalated(
+                Escalation {
+                    reason: "unsure".to_string(),
+                    handoff: "escalated: unsure".to_string(),
+                },
+                call.name.clone().into(),
+                pmin,
+            ));
         }
         match agent.run_quick(&call, emit).await {
             Ok(result) => {
@@ -354,7 +385,11 @@ async fn reflex_turn(
                     cfg: agent.config(),
                 });
                 if matches!(decision, crate::reflex::Decision::Accept(_)) {
-                    return Ok(ReflexResult::Accepted(reflex_ack(&call, &result)));
+                    return Ok(ReflexResult::Accepted(
+                        reflex_ack(&call, &result),
+                        call.name.clone(),
+                        pmin,
+                    ));
                 }
             }
             Err(e) => {
@@ -369,10 +404,14 @@ async fn reflex_turn(
         crate::reflex::Decision::Accept(_) => crate::reflex::Reason::Unsure,
     };
     let call = resp.tool_calls.first().cloned();
-    Ok(ReflexResult::Escalated(Escalation {
-        reason: reason.as_str().to_string(),
-        handoff: crate::reflex::handoff(call.as_ref(), tool_result.as_ref(), reason),
-    }))
+    Ok(ReflexResult::Escalated(
+        Escalation {
+            reason: reason.as_str().to_string(),
+            handoff: crate::reflex::handoff(call.as_ref(), tool_result.as_ref(), reason),
+        },
+        call.map(|c| c.name),
+        pmin,
+    ))
 }
 
 /// Templated ack for an accepted reflex tool (never model prose).

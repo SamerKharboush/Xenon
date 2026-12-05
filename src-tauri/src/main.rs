@@ -19,6 +19,7 @@ mod permissions;
 mod presets;
 mod provider;
 mod reflex;
+mod reflex_log;
 mod runtime;
 mod screenshot;
 mod scripts;
@@ -100,6 +101,20 @@ fn main() -> anyhow::Result<()> {
         );
         println!("Model: {}", engine::selected_model(Some(&cfg)).name);
         println!("Reflex status: {status}");
+        std::process::exit(0);
+    }
+
+    // `xenon --reflex-stats` prints the local routing-log summary and exits.
+    // Reads only the log file under `config_base()` — never the Keychain. Must
+    // run BEFORE the Tauri builder so no window/tray flashes.
+    if std::env::args().any(|a| a == "--reflex-stats") {
+        let path = reflex_log::log_path();
+        if !path.exists() {
+            println!("No reflex routing log yet ({})", path.display());
+            std::process::exit(0);
+        }
+        let turns = reflex_log::parse(&path);
+        print!("{}", reflex_log::report(&reflex_log::compute(&turns)));
         std::process::exit(0);
     }
 

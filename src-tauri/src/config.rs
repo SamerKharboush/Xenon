@@ -522,6 +522,14 @@ pub struct XenonConfig {
     /// "Fast local brain" onboarding step finished (or skipped).
     #[serde(default)]
     pub reflex_onboarding_done: bool,
+    /// Keep a local routing log of reflex decisions (spec §4.6). Off by
+    /// default; the log never leaves this Mac.
+    #[serde(default)]
+    pub reflex_log_enabled: bool,
+    /// Include the utterance text in the routing log (spec §4.6). Off by
+    /// default: no transcript text is written unless this is on.
+    #[serde(default)]
+    pub reflex_log_text: bool,
     // --- voice ---
     /// Wake phrase. Empty means the built-in default: "hey {pet_name}", which
     /// live-updates when the pet is renamed. A non-empty value is treated as
@@ -717,6 +725,8 @@ impl Default for XenonConfig {
             reflex_escalation_count: 0,
             reflex_gate_results: std::collections::BTreeMap::new(),
             reflex_onboarding_done: false,
+            reflex_log_enabled: false,
+            reflex_log_text: false,
         }
     }
 }

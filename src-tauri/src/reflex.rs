@@ -354,6 +354,14 @@ fn contains_word(hay: &str, needle: &str) -> bool {
     false
 }
 
+/// Public p_min for the routing log (spec §4.6): the E3 confidence value that
+/// `decide()` used for the first tool call, or `None` when there were no
+/// logprobs.
+pub fn p_min(resp: &crate::provider::ChatResponse) -> Option<f32> {
+    let call = resp.tool_calls.first()?;
+    min_prob(&resp.logprobs, call)
+}
+
 /// Minimum probability over the tokens that make up the tool name and the
 /// enum/argument values. `None` when nothing matches (then E3 is skipped).
 fn min_prob(logprobs: &[TokenLogprob], call: &ToolCall) -> Option<f32> {

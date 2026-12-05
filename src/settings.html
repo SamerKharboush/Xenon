@@ -307,6 +307,14 @@
                 <span id="reflex-status" class="hint"></span>
                 <div id="reflex-progress" class="hint"></div>
             </div>
+            <div class="checkbox-field">
+                <input type="checkbox" id="reflex_log_enabled">
+                <label for="reflex_log_enabled">Keep a local log of routing decisions (never leaves this Mac)</label>
+            </div>
+            <div class="checkbox-field">
+                <input type="checkbox" id="reflex_log_text">
+                <label for="reflex_log_text">Include what I said in the log</label>
+            </div>
             <div class="hint" id="reflex-gate-results"></div>
         </div>
 
@@ -1174,6 +1182,8 @@
                 document.getElementById('reflex_quality').value = config.reflex_quality ?? 0.5;
                 document.getElementById('reflex_model').value = config.reflex_model || '';
                 document.getElementById('reflex_thinker').value = (config.roles || {}).thinker || '';
+                document.getElementById('reflex_log_enabled').checked = config.reflex_log_enabled === true;
+                document.getElementById('reflex_log_text').checked = config.reflex_log_text === true;
                 updateReflexQualityHint();
                 updateReflexGateResults(config.reflex_gate_results || {});
                 loadReflexManifest();
@@ -1418,6 +1428,8 @@
             config.reflex_model = document.getElementById('reflex_model').value;
             config.roles = config.roles || {};
             config.roles.thinker = document.getElementById('reflex_thinker').value;
+            config.reflex_log_enabled = document.getElementById('reflex_log_enabled').checked;
+            config.reflex_log_text = document.getElementById('reflex_log_text').checked;
             config.web_tools_enabled = document.getElementById('web_tools_enabled').checked;
             config.searxng_url = document.getElementById('searxng_url').value.trim();
             updateConfigFieldFromInputs();
