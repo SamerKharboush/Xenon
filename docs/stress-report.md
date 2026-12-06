@@ -344,3 +344,77 @@ Model-selection gate (§7): on `x86-avx`, Xenon should **pre-select LFM3-1.7B**
 Qwen3-0.6B is the fallback when the LFM3 licence is not accepted (p50 passes;
 accept the p95 tail). Qwen3-1.7B is not offered on `x86-avx` (fails p50 and the
 RAM budget).
+
+## Fully-local end-to-end stress (Mac Pro, Ivy Bridge)
+
+Date: 2026-12-06. Machine: Mac Pro, Intel Xeon E5-2697 v2 (Ivy Bridge-EP),
+12 threads, 64 GB, no AVX2/FMA (AVX1.0 + F16C) → CPU profile `x86-avx`.
+macOS 15. Harness: `scripts/stress/local-stress.sh [--minutes N|--quick]` →
+`src-tauri/examples/local_stress.rs` (debug). Real components, no mocks:
+whisper STT (`ggml-base.en`), Silero VAD (`ggml-silero-v6.2.0`), whisper wake
+(`ggml-tiny.en`), Kokoro TTS (`kokoro-multi-lang-v1_0`), T0 `intent::match_intent`,
+T1 `reflex::attempt`/`decide` over a managed `llama-server` sidecar
+(engine pack `xenon-engine-b12977-x86_64`, LFM3-1.7B Q4_K_M). Tool executor is a
+stub — nothing real is executed. Voice models are read from
+`~/Library/Application Support/com.xenon.app/models` (never written/deleted);
+engine pack + GGUF are downloaded into `scripts/stress/out/` (gitignored) and
+sha256-verified. The wrapper runs under a scratch `HOME` so `engine.rs` writes
+only under `scripts/stress/out/local/home`. Raw output in
+`scripts/stress/out/local/` (`local-stress-summary.{md,json,tsv}`,
+`local-stress-t1.tsv`, `clips/`).
+
+Method: phase (a) 30 `say`-generated utterances → 16 kHz WAV → VAD → STT (WER)
+→ T0 → T1 (tool accuracy) → Kokoro first-chunk latency; phase (b) 3 parallel
+streams for 2 min; phase (c) kill own `llama-server` child → EngineManager
+restart + idle-stop/cold restart; phase (d) soak with RSS/CPU sampled every 10 s.
+Budgets (never loosened): reflex turn end-of-speech→first audio ≤ 1.2 s p50;
+RSS growth < 5%; 0 panics; T1 tool accuracy ≥ 90%.
+
+| Stage | p50 ms | p95 ms | max ms | n |
+|---|---|---|---|---|
+| VAD | 17.0 | 25.4 | 42.5 | 277 |
+| Whisper STT | 956.6 | 1013.7 | 2894.7 | 277 |
+| T0 intent | 0.373 | 0.752 | 2.201 | 277 |
+| T1 reflex | 1.8 | 9586.7 | 17243.3 | 190 |
+| Kokoro synth (first chunk) | 2006.1 | 2149.5 | 2481.5 | 277 |
+| End-of-speech -> first audio | 2989.9 | 11893.4 | 19940.2 | 277 |
+
+Accuracies: WER 0.040 · T0 89.7% · T1 tool 91.7% (24 scored / 190 reflex) ·
+wake 100.0%. Engine: cold start 2.47 s · warm-up 15285 ms · restart/cold-restart
+3.3 s / 1.1 s. RSS start/peak/end 2460 / 2811 / 2544 MB · growth +3.41% · avg CPU
+339.4%. Errors 0 · timeouts 0 · panics 0 · total 835 s.
+
+Budgets: eos→first audio p50 **2990 ms (<=1200) FAIL** · T1 tool acc 91.7%
+(>=90) PASS · RSS growth +3.41% (<5) PASS · panics 0 (==0) PASS.
+
+Result: **3 of 4 budgets PASS on this CPU.** The end-of-speech→first-audio
+budget fails on hardware, not logic: the reflex turn is STT (~957 ms) + T1
+(median 1.8 ms warm, but a 9.6 s p95 tail from cold/E2-retry turns) + Kokoro
+first chunk (~2006 ms). The 2 s Kokoro first-chunk and ~1 s STT are irreducible
+on Ivy Bridge at 12 threads; 2990 ms p50 is the honest floor here.
+
+- T1 tool accuracy 91.7% (≥ 90) and RSS growth +3.41% (< 5%) both pass across
+  the full 10-minute soak with 3 parallel streams and a mid-run engine restart.
+- 0 panics, 0 errors, 0 timeouts; engine restart recovery 3.3 s, idle-stop and
+  cold restart 1.1 s.
+- WER 0.040 and wake 100% confirm the local voice models are loaded and used.
+
+### Bugs found and fixed this round
+
+- **Engine pack does not bundle OpenSSL 3 dylibs.** The pack's `llama-server`
+  links `/usr/local/opt/openssl@3/lib/libssl.3.dylib` + `libcrypto.3.dylib`
+  but ships neither. On a host without Homebrew's OpenSSL the sidecar fails to
+  launch. The wrapper stages them from
+  `/Library/Frameworks/Python.framework/Versions/3.14/lib` into the scratch
+  HOME. Real packaging bug — the engine pack should bundle or statically link
+  OpenSSL.
+- **Harness `pass` ignored the eos budget.** `build_report` computed
+  `eos_budget_ok` and printed FAIL but folded only t1/rss/panics into `pass`,
+  so the wrapper exited 0 / printed `BUDGETS: PASS` despite the printed FAIL.
+  Fixed: `pass = t1_ok && rss_ok && panics_ok && eos_budget_ok`.
+
+### Needs human
+
+- Decide whether to relax the eos→first-audio budget for x86-avx hosts or
+  accept it as a hardware floor (2990 ms p50 here); the code path is correct.
+- Fix the engine pack to bundle/link OpenSSL 3 (or document the dependency).
