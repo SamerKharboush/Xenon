@@ -11,14 +11,15 @@
 //! Tauri commands call. `recommend` is pure.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
+use tauri::Manager;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
 
-use crate::config::{config_base, XenonConfig};
+use crate::config::{app_data_dir, XenonConfig};
 use crate::engine::{self, CpuProfile};
 
 /// Tauri event for pack install progress.
@@ -579,9 +580,9 @@ pub fn is_installed_cached(comp: &Component, roots: &PackRoots, cache_file: &Pat
     verify_sha_cached(&p, &comp.sha256, cache_file)
 }
 
-/// Cache file for verified SHA-256 results (under `config_base()`).
+/// Cache file for verified SHA-256 results (under `app_data_dir()`).
 pub fn verify_cache_path() -> PathBuf {
-    config_base().join("pack-verify-cache.json")
+    app_data_dir().join("pack-verify-cache.json")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -718,6 +719,18 @@ pub struct PackManager {
     installing: AtomicBool,
     /// Latest progress per component, so a reopened window shows live state.
     last: std::sync::Mutex<Vec<Progress>>,
+    /// Menu-bar status item (top of the tray menu) + last tray title, so the
+    /// install can update them without rebuilding the menu.
+    tray: std::sync::Mutex<TrayState>,
+}
+
+/// Menu-bar state for the local-pack download.
+#[derive(Default)]
+struct TrayState {
+    /// Disabled "Local pack: …" item at the top of the tray menu.
+    status_item: Option<tauri::menu::MenuItem<tauri::Wry>>,
+    /// Last title set on the tray icon (`None` = cleared).
+    title: Option<String>,
 }
 
 impl PackManager {
@@ -727,7 +740,12 @@ impl PackManager {
             cancel_tx: watch::channel(false).0,
             installing: AtomicBool::new(false),
             last: std::sync::Mutex::new(Vec::new()),
+            tray: std::sync::Mutex::new(TrayState::default()),
         })
+    }
+    /// Remember the tray status item (created once at startup).
+    pub fn set_tray_status_item(&self, item: tauri::menu::MenuItem<tauri::Wry>) {
+        self.tray.lock().unwrap().status_item = Some(item);
     }
     pub fn cancel(&self) {
         let _ = self.cancel_tx.send(true);
@@ -754,11 +772,123 @@ impl PackManager {
     }
 }
 
-/// Tray tooltip while a pack download runs (issue #13). No-op without a tray.
-fn set_tray_tooltip(app: &tauri::AppHandle, text: &str) {
-    if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_tooltip(Some(text.to_string()));
+/// Menu-bar text for a running install. Pure; tested.
+pub fn tray_title(pct: u32) -> String {
+    format!("↓ {pct}%")
+}
+
+/// Menu-bar tooltip for a running install. Pure; tested.
+pub fn tray_tooltip(component: &str, done: u64, total: u64, eta_secs: Option<u64>) -> String {
+    let mut s = format!("Downloading local pack — {component} {} / {}", fmt_bytes(done), fmt_bytes(total));
+    if let Some(e) = eta_secs {
+        s.push_str(&format!(" · ETA {}", fmt_eta(e)));
     }
+    s
+}
+
+/// Top-of-menu status line. Pure; tested.
+pub fn tray_status_line(pct: u32, eta_secs: Option<u64>) -> String {
+    match eta_secs {
+        Some(e) => format!("Local pack: downloading {pct}% — ETA {}", fmt_eta(e)),
+        None => format!("Local pack: downloading {pct}%"),
+    }
+}
+
+/// Bytes as a short human string (B / KB / MB / GB). Pure; tested.
+pub fn fmt_bytes(n: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else if v >= 100.0 {
+        format!("{v:.0} {}", UNITS[u])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Seconds as a short ETA string ("45 s", "4 min", "1 h 5 min"). Pure; tested.
+pub fn fmt_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        format!("{} min", secs / 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
+    }
+}
+
+/// Overall percent across all components of an install, from per-component
+/// (done, total). Components with `total == 0` (unknown size, e.g. engine
+/// before the server reports length) are skipped, not counted as done.
+/// Pure; tested.
+pub fn overall_percent(progress: &[Progress]) -> u32 {
+    let (mut done, mut total) = (0u64, 0u64);
+    for p in progress {
+        if p.total > 0 && !p.component.is_empty() && p.component != "pack" {
+            done += p.done.min(p.total);
+            total += p.total;
+        }
+    }
+    if total == 0 {
+        return 0;
+    }
+    (done.saturating_mul(100) / total).min(100) as u32
+}
+
+/// ETA in seconds from overall done/total and elapsed time, or `None` when
+/// there is nothing to estimate from. Pure; tested.
+pub fn overall_eta(progress: &[Progress], elapsed_secs: u64) -> Option<u64> {
+    let (mut done, mut total) = (0u64, 0u64);
+    for p in progress {
+        if p.total > 0 && !p.component.is_empty() && p.component != "pack" {
+            done += p.done.min(p.total);
+            total += p.total;
+        }
+    }
+    if total == 0 || done == 0 || elapsed_secs == 0 || done >= total {
+        return None;
+    }
+    let per_sec = done as f64 / elapsed_secs as f64;
+    if per_sec <= 0.0 {
+        return None;
+    }
+    Some(((total - done) as f64 / per_sec).round() as u64)
+}
+
+/// Apply the tray title/tooltip/menu status for the current install state.
+/// `pct`/`eta` are precomputed by the caller (throttled). No-op without a tray.
+fn set_tray_progress(
+    app: &tauri::AppHandle,
+    mgr: &PackManager,
+    title: Option<String>,
+    tooltip: String,
+    status: String,
+) {
+    let item = mgr.tray.lock().unwrap().status_item.clone();
+    if let Some(item) = item {
+        let _ = item.set_text(&status);
+    }
+    if let Some(tray) = app.tray_by_id("main") {
+        let mut st = mgr.tray.lock().unwrap();
+        if st.title != title {
+            let _ = tray.set_title(title.as_deref());
+            st.title = title;
+        }
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+/// Clear the tray title/tooltip when no install is running.
+fn clear_tray_progress(app: &tauri::AppHandle, mgr: &PackManager) {
+    set_tray_progress(app, mgr, None, "Xenon".into(), "Local pack: ready ✓".into());
 }
 
 /// Install one component. `emit` receives progress; `cancel` is polled.
@@ -1277,7 +1407,8 @@ pub struct PackInstallArgs {
 ///
 /// Downloads are owned by the backend: closing the onboarding window does not
 /// cancel them. `installing` / `progress` on `PackManager` let a reopened
-/// window show live state, and the tray tooltip mirrors the percentage.
+/// window show live state; the menu bar mirrors the overall percentage
+/// (title + tooltip + status item) and a notification fires on completion.
 #[tauri::command]
 pub async fn pack_install(
     app: tauri::AppHandle,
@@ -1291,11 +1422,71 @@ pub async fn pack_install(
         .map_err(|_| "a pack install is already in progress".to_string())?;
     let _ = mgr.cancel_tx.send_replace(false);
     mgr.installing.store(true, Ordering::SeqCst);
+    let tts_on = cfg.read().await.tts_enabled;
     let mgr = mgr.inner().clone();
     let res = pack_install_run(&app, &mgr, &cfg, args).await;
     mgr.installing.store(false, Ordering::SeqCst);
-    set_tray_tooltip(&app, "Xenon");
+    match &res {
+        Ok(()) => {
+            clear_tray_progress(&app, &mgr);
+            notify("Xenon is ready — fully local");
+            if tts_on {
+                speak(&app, "Xenon is ready — fully local.");
+            }
+        }
+        Err(e) if e == "cancelled" => clear_tray_progress(&app, &mgr),
+        Err(e) => {
+            let short = short_reason(e);
+            set_tray_progress(
+                &app,
+                &mgr,
+                None,
+                "Xenon".into(),
+                "Local pack: failed — open Settings to retry".into(),
+            );
+            notify(&format!("Local pack download failed: {short}"));
+        }
+    }
     res
+}
+
+/// First component of an error string (`"<id>: <reason>"` → `"<id> — <reason>"`).
+fn short_reason(err: &str) -> String {
+    // Notification body must stay short; truncate long tail text.
+    const MAX: usize = 160;
+    let s = match err.split_once(": ") {
+        Some((id, reason)) => format!("{id} — {reason}"),
+        None => err.to_string(),
+    };
+    if s.chars().count() > MAX {
+        let mut out: String = s.chars().take(MAX - 1).collect();
+        out.push('…');
+        out
+    } else {
+        s
+    }
+}
+
+/// Post a macOS notification via `osascript` (no new dependency).
+fn notify(message: &str) {
+    let script = format!(
+        "display notification {} with title {}",
+        osascript_str(message),
+        osascript_str("Xenon")
+    );
+    let _ = std::process::Command::new("osascript").arg("-e").arg(script).spawn();
+}
+
+/// Quote a string for an AppleScript string literal.
+fn osascript_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Pet speaks a short line through the existing TTS path (no new Pet State).
+fn speak(app: &tauri::AppHandle, text: &str) {
+    if let Some(rt) = app.try_state::<crate::runtime::Runtime>() {
+        let _ = rt.tts_handle().speak(text);
+    }
 }
 
 /// Body of `pack_install` (flags/tooltip are handled by the wrapper).
@@ -1315,13 +1506,47 @@ async fn pack_install_run(
     let cancel = mgr.cancelled_fn();
     let app2 = app.clone();
     let mgr2 = mgr.clone();
-    let last_pct = AtomicU32::new(u32::MAX);
+    // Overall progress across every component of THIS install (not per file).
+    let overall = std::sync::Mutex::new(Vec::<Progress>::new());
+    let start = std::time::Instant::now();
+    let last_tray = std::sync::Mutex::new(std::time::Instant::now());
     let emit = move |p: Progress| {
         mgr2.record(&p);
-        if let Some(pct) = p.done.checked_mul(100).and_then(|v| v.checked_div(p.total)).map(|v| (v as u32).min(100)) {
-            if pct != last_pct.swap(pct, Ordering::SeqCst) {
-                set_tray_tooltip(&app2, &format!("Downloading local pack {pct}%"));
+        {
+            let mut ov = overall.lock().unwrap();
+            match ov.iter_mut().find(|q| q.component == p.component) {
+                Some(slot) => *slot = p.clone(),
+                None => ov.push(p.clone()),
             }
+        }
+        // Menu bar at most 2×/s.
+        let now = std::time::Instant::now();
+        let due = {
+            let mut lt = last_tray.lock().unwrap();
+            if now.duration_since(*lt) >= std::time::Duration::from_millis(500) {
+                *lt = now;
+                true
+            } else {
+                false
+            }
+        };
+        if due {
+            let ov = overall.lock().unwrap();
+            let pct = overall_percent(&ov);
+            let eta = overall_eta(&ov, start.elapsed().as_secs());
+            let cur = ov
+                .iter()
+                .find(|q| q.phase == "download" || q.phase == "verifying" || q.phase == "extract");
+            let (comp, done, total) = cur
+                .map(|q| (q.component.clone(), q.done, q.total))
+                .unwrap_or_default();
+            set_tray_progress(
+                &app2,
+                &mgr2,
+                Some(tray_title(pct)),
+                tray_tooltip(&comp, done, total, eta),
+                tray_status_line(pct, eta),
+            );
         }
         let _ = app2.emit(PACK_EVENT, &p);
     };
@@ -1948,5 +2173,81 @@ mod tests {
         install_component(vad, &roots, &cancel, &emit).await.expect("live VAD install");
         assert!(is_installed(vad, &roots));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+
+    fn p(component: &str, done: u64, total: u64, phase: &str) -> Progress {
+        Progress { component: component.into(), done, total, phase: phase.into() }
+    }
+
+    #[test]
+    fn fmt_bytes_units() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(120 * 1024 * 1024), "120 MB");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn fmt_eta_units() {
+        assert_eq!(fmt_eta(0), "0 s");
+        assert_eq!(fmt_eta(45), "45 s");
+        assert_eq!(fmt_eta(240), "4 min");
+        assert_eq!(fmt_eta(3600), "1 h");
+        assert_eq!(fmt_eta(3900), "1 h 5 min");
+    }
+
+    #[test]
+    fn overall_percent_across_components() {
+        // 120/1100 MB + 2/2 MB done → ~11%
+        let v = vec![p("reflex", 120, 1100, "download"), p("vad", 2, 2, "done")];
+        assert_eq!(overall_percent(&v), 11);
+        // total==0 (engine, unknown size) skipped, not counted as done
+        let v = vec![p("engine", 0, 0, "download"), p("vad", 1, 4, "download")];
+        assert_eq!(overall_percent(&v), 25);
+        // "pack" sentinel ignored
+        let v = vec![p("pack", 1, 1, "done"), p("vad", 0, 4, "download")];
+        assert_eq!(overall_percent(&v), 0);
+        assert_eq!(overall_percent(&[]), 0);
+        // done clamped to total
+        let v = vec![p("vad", 99, 4, "download")];
+        assert_eq!(overall_percent(&v), 100);
+    }
+
+    #[test]
+    fn overall_eta_math() {
+        // 100 of 400 done in 10s → 300 remaining at 10/s → 30s
+        let v = vec![p("reflex", 100, 400, "download")];
+        assert_eq!(overall_eta(&v, 10), Some(30));
+        // nothing done yet → None
+        assert_eq!(overall_eta(&v, 0), None);
+        let v0 = vec![p("reflex", 0, 400, "download")];
+        assert_eq!(overall_eta(&v0, 10), None);
+        // complete → None
+        let vd = vec![p("reflex", 400, 400, "done")];
+        assert_eq!(overall_eta(&vd, 10), None);
+        // unknown total → None
+        let vu = vec![p("engine", 5, 0, "download")];
+        assert_eq!(overall_eta(&vu, 10), None);
+    }
+
+    #[test]
+    fn tray_text_formatting() {
+        assert_eq!(tray_title(42), "↓ 42%");
+        assert_eq!(
+            tray_tooltip("Fast brain", 120 * 1024 * 1024, 1100 * 1024 * 1024, Some(240)),
+            "Downloading local pack — Fast brain 120 MB / 1.1 GB · ETA 4 min"
+        );
+        assert_eq!(
+            tray_tooltip("VAD", 0, 2 * 1024 * 1024, None),
+            "Downloading local pack — VAD 0 B / 2.0 MB"
+        );
+        assert_eq!(tray_status_line(42, Some(240)), "Local pack: downloading 42% — ETA 4 min");
+        assert_eq!(tray_status_line(7, None), "Local pack: downloading 7%");
     }
 }

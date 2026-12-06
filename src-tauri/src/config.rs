@@ -134,10 +134,16 @@ fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// One app-data root for everything Xenon writes (`<base>/com.xenon.app`):
+/// engines, reflex models, logs, and pack/manifest/verify state. Same dir
+/// `models_dir()` lives in. Only `xenon/config.json` stays at `<base>/xenon/`.
+pub(crate) fn app_data_dir() -> PathBuf {
+    config_base().join("com.xenon.app")
+}
+
 fn app_support_models() -> PathBuf {
     // ~/Library/Application Support/com.xenon.app/models
-    home_dir()
-        .join("Library/Application Support/com.xenon.app/models")
+    app_data_dir().join("models")
 }
 
 /// Models directory, shared with the voice lane.

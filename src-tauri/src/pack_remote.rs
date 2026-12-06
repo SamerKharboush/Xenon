@@ -26,7 +26,7 @@ use base64::Engine;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::config::config_base;
+use crate::config::app_data_dir;
 use crate::pack::{bundled_manifest, PackManifest};
 
 /// Repo slug — the updater's constant (single release source).
@@ -73,13 +73,13 @@ pub struct ManifestState {
 }
 
 pub fn state_path() -> PathBuf {
-    config_base().join("pack-manifest-state.json")
+    app_data_dir().join("pack-manifest-state.json")
 }
 pub fn cache_json_path() -> PathBuf {
-    config_base().join("pack-manifest.cache.json")
+    app_data_dir().join("pack-manifest.cache.json")
 }
 pub fn cache_sig_path() -> PathBuf {
-    config_base().join("pack-manifest.cache.sig")
+    app_data_dir().join("pack-manifest.cache.sig")
 }
 
 pub fn load_state() -> ManifestState {
@@ -547,6 +547,7 @@ mod tests {
         let raw = manifest_json(2);
         let sig = sign(&sk, &raw);
         // Cache written by hand (store_cache is private): simulate accepted.
+        std::fs::create_dir_all(cache_json_path().parent().unwrap()).unwrap();
         std::fs::write(cache_json_path(), &raw).unwrap();
         std::fs::write(cache_sig_path(), &sig).unwrap();
         // Placeholder key → cache unreadable (fail closed).

@@ -1,4 +1,5 @@
 mod agent;
+mod app_data;
 mod audio;
 mod audio_dsp;
 mod browser;
@@ -124,6 +125,12 @@ fn main() -> anyhow::Result<()> {
         print!("{}", reflex_log::report(&reflex_log::compute(&turns)));
         std::process::exit(0);
     }
+
+    // One-time: move Xenon-owned files out of the shared Application Support
+    // root into `com.xenon.app/` (engines, reflex models, logs, pack state).
+    // Must run before any pack/engine init. Idempotent; touches only paths
+    // Xenon itself created.
+    app_data::migrate();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -365,11 +372,20 @@ fn setup_tray(app: &tauri::App) -> anyhow::Result<()> {
     let support_item = MenuItem::with_id(app, "support", "Support Xenon ♥", true, None::<&str>)?;
     let escalations_item =
         MenuItem::with_id(app, "escalations", "Escalations today", false, None::<&str>)?;
+    // Local-pack status at the top (disabled); text updated by pack::*.
+    let pack_status_item =
+        MenuItem::with_id(app, "pack-status", "Local pack: ready ✓", false, None::<&str>)?;
+    // Deep link: Settings → Local pack.
+    let pack_open_item =
+        MenuItem::with_id(app, "pack-open", "Open Local pack…", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
         app,
         &[
+            &pack_status_item,
+            &pack_open_item,
+            &sep,
             &show_item,
             &talk_item,
             &type_item,
@@ -381,6 +397,11 @@ fn setup_tray(app: &tauri::App) -> anyhow::Result<()> {
             &quit_item,
         ],
     )?;
+
+    // Let the pack install update the status line in place.
+    if let Some(mgr) = app.try_state::<std::sync::Arc<pack::PackManager>>() {
+        mgr.set_tray_status_item(pack_status_item.clone());
+    }
 
     // Hand the tray menu + a detached update item to the updater. It appends
     // the item ("Update to vX.Y.Z…") only when a newer release is found, so the
@@ -427,6 +448,9 @@ fn setup_tray(app: &tauri::App) -> anyhow::Result<()> {
                         let _ = app.emit("xenon-notice", format!("Update check failed: {e}"));
                     }
                 });
+            }
+            "pack-open" => {
+                let _ = ui::open_settings(app.app_handle().clone(), Some("local-pack-section".into()));
             }
             "support" => {
                 // Open Settings scrolled to the Support section.

@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
 
-use crate::config::{config_base, XenonConfig};
+use crate::config::XenonConfig;
 #[cfg(test)]
 use crate::provider::{ChatMessage, ChatRequest, ChatRole, OpenAICompatProvider, Provider};
 use crate::ui::ArcRwLockConfig;
@@ -227,13 +227,13 @@ pub fn gate_required() -> bool {
 // ---------------------------------------------------------------------- paths
 
 pub fn engines_dir() -> PathBuf {
-    config_base().join("engines")
+    crate::config::app_data_dir().join("engines")
 }
 pub fn models_dir() -> PathBuf {
-    config_base().join("models").join("reflex")
+    crate::config::app_data_dir().join("models").join("reflex")
 }
 fn logs_dir() -> PathBuf {
-    config_base().join("logs")
+    crate::config::app_data_dir().join("logs")
 }
 pub fn engine_log() -> PathBuf {
     logs_dir().join("engine.log")
@@ -952,6 +952,10 @@ pub(crate) async fn download_verified(
 /// Cancellable variant. `cancel` polled per chunk; on cancellation the
 /// `.part` is KEPT (so the next call resumes with `Range`) and the error
 /// string is [`crate::pack::CANCELLED`].
+///
+/// Stall detection: a stream that produces no bytes for [`STALL_SECS`] is
+/// aborted and retried with Range resume up to [`STALL_MAX_ATTEMPTS`] times
+/// with exponential backoff ([`stall_backoff`]); then it fails visibly.
 pub(crate) async fn download_verified_cancellable(
     url: &str,
     dest: &Path,
@@ -975,6 +979,10 @@ pub(crate) async fn download_verified_cancellable(
     // Resume from an existing `.part` (previous interrupted / cancelled run).
     let mut written: u64 = file.metadata().map(|m| m.len()).unwrap_or(0);
     file.seek(SeekFrom::End(0))?;
+    // Already-present `.part` bytes count as done in total-progress math.
+    if written > 0 {
+        progress(written, 0);
+    }
     let mut total: u64 = 0;
     let mut attempt: u32 = 0;
     let cancelled_msg = crate::pack::CANCELLED.to_string();
@@ -1026,40 +1034,89 @@ pub(crate) async fn download_verified_cancellable(
 
             let mut failed: Option<String> = None;
             let mut was_cancelled = false;
+            let mut stalled = false;
             let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                if cancel() {
-                    was_cancelled = true;
-                    break;
-                }
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        failed = Some(format!("download body failed: {e}"));
-                        break;
+            let mut last_progress = std::time::Instant::now();
+            loop {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(STALL_CHECK_MS),
+                    stream.next(),
+                )
+                .await
+                {
+                    Ok(Some(chunk)) => {
+                        if cancel() {
+                            was_cancelled = true;
+                            break;
+                        }
+                        match chunk {
+                            Ok(c) => {
+                                if let Err(e) = file.write_all(&c) {
+                                    failed = Some(e.to_string());
+                                    break;
+                                }
+                                written += c.len() as u64;
+                                last_progress = std::time::Instant::now();
+                                progress(written, total);
+                            }
+                            Err(e) => {
+                                failed = Some(format!("download body failed: {e}"));
+                                break;
+                            }
+                        }
                     }
-                };
-                if let Err(e) = file.write_all(&chunk) {
-                    failed = Some(e.to_string());
-                    break;
+                    Ok(None) => break, // stream finished
+                    Err(_) => {
+                        // timeout tick: check stall + cancellation
+                        if cancel() {
+                            was_cancelled = true;
+                            break;
+                        }
+                        if is_stalled(0, last_progress.elapsed().as_millis() as u64, STALL_SECS * 1000) {
+                            stalled = true;
+                            break;
+                        }
+                    }
                 }
-                written += chunk.len() as u64;
-                progress(written, total);
             }
             if was_cancelled {
                 file.flush()?;
                 bail!("{cancelled_msg}");
             }
-            if let Some(e) = failed {
-                if attempt < 3 {
+            let mut attempt_failed: Option<String> = failed;
+            if stalled && attempt_failed.is_none() {
+                attempt_failed = Some(format!("stalled: no bytes for {STALL_SECS}s"));
+            }
+            if let Some(e) = attempt_failed {
+                // `attempt` counts retries used; stalled downloads get
+                // STALL_MAX_ATTEMPTS retries, other body errors get 3.
+                let can_retry = if stalled {
+                    stall_should_retry(stalled, attempt + 1)
+                } else {
+                    attempt < 3
+                };
+                if can_retry {
                     attempt += 1;
                     file.flush()?;
-                    log::warn!("download attempt {attempt} failed: {e}; resuming at {written}");
+                    let delay = stall_backoff(attempt);
+                    log::warn!("download attempt {attempt} failed: {e}; retry in {}ms at {written}", delay.as_millis());
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 bail!("{e}");
             }
+            // Stream ended cleanly. If the server closed early, treat as a
+            // retryable break when we know `total`.
             file.flush()?;
+            if total > 0 && written < total {
+                if attempt < 3 {
+                    attempt += 1;
+                    log::warn!("download ended early at {written}/{total}; retry in {}ms", stall_backoff(attempt).as_millis());
+                    tokio::time::sleep(stall_backoff(attempt)).await;
+                    continue;
+                }
+                bail!("download truncated at {written}/{total}");
+            }
             break;
         }
         Ok::<(), anyhow::Error>(())
@@ -1083,6 +1140,31 @@ pub(crate) async fn download_verified_cancellable(
     std::fs::rename(&part, dest)?;
     Ok(())
 }
+
+/// No bytes for this many seconds → stalled → retry with Range resume.
+pub(crate) const STALL_SECS: u64 = 60;
+/// Max retries for a stalled download before failing visibly.
+pub(crate) const STALL_MAX_ATTEMPTS: u32 = 5;
+/// Tick used to poll stall/cancellation while waiting for the next chunk.
+const STALL_CHECK_MS: u64 = 500;
+
+/// Pure: after `attempt` retries (1-based), should a stalled download retry?
+pub(crate) fn stall_should_retry(stalled: bool, attempt: u32) -> bool {
+    stalled && attempt < STALL_MAX_ATTEMPTS
+}
+
+/// Pure: exponential backoff for retry `attempt` (1-based): 1s,2s,4s,… cap 30s.
+pub(crate) fn stall_backoff(attempt: u32) -> std::time::Duration {
+    let secs = 1u64.checked_shl(attempt.saturating_sub(1).min(16)).unwrap_or(30).min(30);
+    std::time::Duration::from_secs(secs.clamp(1, 30))
+}
+
+/// Pure stall detector. `last_byte_ms` = ms timestamp of last received byte
+/// (or download start), `now_ms` = current ms. No bytes for `stall_ms` → stalled.
+pub(crate) fn is_stalled(last_byte_ms: u64, now_ms: u64, stall_ms: u64) -> bool {
+    now_ms.saturating_sub(last_byte_ms) >= stall_ms
+}
+
 
 // ------------------------------------------------------------------ extraction
 
@@ -1613,11 +1695,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _g = crate::config::ConfigDirGuard::new(dir.clone());
         let tag = manifest().engine.tag.clone();
-        std::fs::create_dir_all(dir.join("engines").join(&tag).join("bin")).unwrap();
-        std::fs::write(dir.join("engines").join(&tag).join("bin").join("llama-server"), b"stub").unwrap();
-        std::fs::create_dir_all(dir.join("models").join("reflex")).unwrap();
+        let ad = crate::config::app_data_dir();
+        std::fs::create_dir_all(ad.join("engines").join(&tag).join("bin")).unwrap();
+        std::fs::write(ad.join("engines").join(&tag).join("bin").join("llama-server"), b"stub").unwrap();
+        std::fs::create_dir_all(ad.join("models").join("reflex")).unwrap();
         let model = selected_model(None);
-        std::fs::write(dir.join("models").join("reflex").join(&model.file), b"stub").unwrap();
+        std::fs::write(ad.join("models").join("reflex").join(&model.file), b"stub").unwrap();
 
         let cfg = Arc::new(tokio::sync::RwLock::new(crate::config::XenonConfig::default()));
         let mgr = EngineManager::with_parts(None, Some(cfg.clone()), spawn, sup);
@@ -1767,17 +1850,18 @@ mod tests {
         let _g = crate::config::ConfigDirGuard::new(dir.clone());
         // start() reads the manifest tag; create that layout.
         let tag = manifest().engine.tag.clone();
-        std::fs::create_dir_all(dir.join("engines").join(&tag).join("bin")).unwrap();
+        let ad = crate::config::app_data_dir();
+        std::fs::create_dir_all(ad.join("engines").join(&tag).join("bin")).unwrap();
         std::fs::copy(
             dir.join("bin").join("llama-server"),
-            dir.join("engines").join(&tag).join("bin").join("llama-server"),
+            ad.join("engines").join(&tag).join("bin").join("llama-server"),
         )
         .unwrap();
-        std::fs::create_dir_all(dir.join("models").join("reflex")).unwrap();
+        std::fs::create_dir_all(ad.join("models").join("reflex")).unwrap();
         let model = selected_model(None);
         std::fs::copy(
             dir.join("model.gguf"),
-            dir.join("models").join("reflex").join(&model.file),
+            ad.join("models").join("reflex").join(&model.file),
         )
         .unwrap();
         mgr.start().await.expect("start");
@@ -1816,12 +1900,13 @@ mod tests {
         let _g = crate::config::ConfigDirGuard::new(dir.clone());
         // start() reads the manifest tag; create that layout.
         let tag = manifest().engine.tag.clone();
-        std::fs::create_dir_all(dir.join("engines").join(&tag).join("bin")).unwrap();
-        std::fs::copy(dir.join("bin").join("llama-server"), dir.join("engines").join(&tag).join("bin").join("llama-server")).unwrap();
-        std::fs::create_dir_all(dir.join("models").join("reflex")).unwrap();
+        let ad = crate::config::app_data_dir();
+        std::fs::create_dir_all(ad.join("engines").join(&tag).join("bin")).unwrap();
+        std::fs::copy(dir.join("bin").join("llama-server"), ad.join("engines").join(&tag).join("bin").join("llama-server")).unwrap();
+        std::fs::create_dir_all(ad.join("models").join("reflex")).unwrap();
         // selected_model uses config None -> default lfm3 file name.
         let model = selected_model(None);
-        std::fs::copy(dir.join("model.gguf"), dir.join("models").join("reflex").join(&model.file)).unwrap();
+        std::fs::copy(dir.join("model.gguf"), ad.join("models").join("reflex").join(&model.file)).unwrap();
         mgr.start().await.expect("start");
         let st = wait_status(&mgr, "failed", 10000).await;
         assert!(matches!(st, Status::Failed { .. }), "status: {st}");
@@ -1866,7 +1951,7 @@ mod tests {
 
         let profile = mgr.profile().await.expect("hidden profile");
         assert_eq!(profile.name, PROVIDER_NAME);
-        assert!(!std::fs::read_to_string(config_base().join("xenon").join("config.json"))
+        assert!(!std::fs::read_to_string(crate::config::config_base().join("xenon").join("config.json"))
             .map(|c| c.contains(PROVIDER_NAME))
             .unwrap_or(false));
 
@@ -1907,5 +1992,40 @@ mod tests {
         assert!(logprob_count > 0, "expected logprobs");
         mgr.stop().await;
         assert!(matches!(mgr.status(), Status::Stopped));
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stall_detector_pure() {
+        assert!(!is_stalled(1_000, 1_500, 60_000));
+        assert!(!is_stalled(1_000, 60_999, 60_000));
+        assert!(is_stalled(1_000, 61_000, 60_000));
+        assert!(is_stalled(0, 60_000, 60_000));
+        assert!(!is_stalled(0, 59_999, 60_000));
+    }
+
+    #[test]
+    fn stall_backoff_exponential_cap() {
+        assert_eq!(stall_backoff(1), Duration::from_secs(1));
+        assert_eq!(stall_backoff(2), Duration::from_secs(2));
+        assert_eq!(stall_backoff(3), Duration::from_secs(4));
+        assert_eq!(stall_backoff(4), Duration::from_secs(8));
+        assert_eq!(stall_backoff(5), Duration::from_secs(16));
+        assert_eq!(stall_backoff(99), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn stall_retry_budget() {
+        assert!(stall_should_retry(true, 1));
+        assert!(stall_should_retry(true, 4));
+        assert!(!stall_should_retry(true, STALL_MAX_ATTEMPTS));
+        assert!(!stall_should_retry(false, 1));
+        assert_eq!(STALL_SECS, 60);
+        assert_eq!(STALL_MAX_ATTEMPTS, 5);
     }
 }
