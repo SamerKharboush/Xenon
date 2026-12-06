@@ -520,8 +520,8 @@ mod tests {
 
     /// Task 8: bundled manifest serial has been bumped.
     #[test]
-    fn bundled_manifest_serial_is_two() {
-        assert_eq!(bundled_manifest().serial, 2);
+    fn bundled_manifest_serial_is_current() {
+        assert_eq!(bundled_manifest().serial, 3);
     }
 
     #[test]

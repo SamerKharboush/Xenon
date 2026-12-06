@@ -1,21 +1,21 @@
 {
   "//": "Local pack manifest v2 (docs/specs/local-pack.md §3). Single source of truth: engine + every downloadable component. engine::manifest() derives its model list from the kind=reflex components below. sha256/size for voice files cross-checked against the Hugging Face LFS oids; the Kokoro tarball was hashed from the GitHub release asset.",
   "schema": 2,
-  "serial": 2,
+  "serial": 3,
   "issued": "2026-12-05",
   "engine": {
-    "tag": "b12977",
+    "tag": "b12977-r2",
     "min_tag": "b11960",
     "licence": "MIT",
     "licence_url": "https://github.com/ggml-org/llama.cpp/blob/master/LICENSE",
     "assets": {
       "arm64": {
-        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977/xenon-engine-b12977-arm64.tar.gz",
-        "sha256": "1b413e0f5e05c919392cc197940e6837e6108b429e1e5b375b2eef1f5bdb0f89"
+        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977-r2/xenon-engine-b12977-r2-arm64.tar.gz",
+        "sha256": "0919961122aee2bc3e007e2b9c28610f65c433b88694fe93d35f881f08b126f5"
       },
       "x86_64": {
-        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977/xenon-engine-b12977-x86_64.tar.gz",
-        "sha256": "2db9a0cf9b700f148906142ec43b3bb927421e89daa129ec47dcb772c4daa5c0"
+        "url": "https://github.com/SamerKharboush/Xenon/releases/download/engine-b12977-r2/xenon-engine-b12977-r2-x86_64.tar.gz",
+        "sha256": "622eb8772e67a6e8cbf8b2bbb3da526fb91192a02135c77d30fc2c783fd9a4c1"
       }
     }
   },
