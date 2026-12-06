@@ -49,6 +49,12 @@ trap cleanup EXIT
 tar -xzf "$TARBALL" -C "$WORK"
 SERVER=$(find "$WORK" -type f -name llama-server | head -1)
 [[ -n "$SERVER" ]] || die "no llama-server in $TARBALL"
+PKG_ROOT=$(cd "$(dirname "$SERVER")/.." && pwd -P)
+
+# --- dependency check (no Homebrew / absolute dylibs) ------------------------
+HERE=$(cd "$(dirname "$0")" && pwd)
+"$HERE/check-engine-deps.sh" "$PKG_ROOT"
+
 ARCH=$(uname -m)
 
 # --- free port (never 8080 / 18140 / 20128) ----------------------------------

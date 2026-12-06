@@ -4,7 +4,10 @@
 # docs/research/2026-12-tiny-local-cascade.md ("Build recipe for the engine
 # pack").
 #
-#   scripts/build-engine.sh <arm64|x86_64> <llama.cpp tag, e.g. b12977> <outdir>
+#   scripts/build-engine.sh <arm64|x86_64> <llama.cpp tag> <outdir>
+#
+# <tag> is bNNNNN or a revision bNNNNN-rN (e.g. b12977-r2). The -rN suffix is
+# stripped for the git clone; it only namespaces the output artifact names.
 #
 # Produces <outdir>/xenon-engine-<tag>-<arch>.tar.gz (+ .sha256) and the
 # unpacked tree <outdir>/xenon-engine-<tag>-<arch>/{bin,lib}.
@@ -35,11 +38,17 @@ case "$ARCH" in
   *) die "arch must be arm64 or x86_64, got '$ARCH'" ;;
 esac
 
-# Tag must look like bNNNNN and be >= MIN_TAG.
-[[ "$TAG" =~ ^b([0-9]+)$ ]] || die "tag must look like bNNNNN, got '$TAG'"
+# Tag must look like bNNNNN or bNNNNN-rN, with NNNNN >= MIN_TAG.
+# The llama.cpp git tag is the base tag; -rN only namespaces artifact names.
+if [[ "$TAG" =~ ^b([0-9]+)-r[0-9]+$ ]]; then
+  LLAMA_TAG="b${BASH_REMATCH[1]}"
+else
+  LLAMA_TAG="$TAG"
+fi
+[[ "$LLAMA_TAG" =~ ^b([0-9]+)$ ]] || die "tag must look like bNNNNN or bNNNNN-rN, got '$TAG'"
 TAG_NUM=${BASH_REMATCH[1]}
 if (( TAG_NUM < ${MIN_TAG#b} )); then
-  die "tag $TAG must be >= $MIN_TAG (LFM3 support)"
+  die "tag $LLAMA_TAG must be >= $MIN_TAG (LFM3 support)"
 fi
 
 command -v cmake >/dev/null || die "cmake not found"
@@ -54,14 +63,15 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/xenon-engine.XXXXXX")
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
-echo "==> cloning ggml-org/llama.cpp@$TAG"
-git clone --quiet --depth 1 --branch "$TAG" \
+echo "==> cloning ggml-org/llama.cpp@$LLAMA_TAG"
+git clone --quiet --depth 1 --branch "$LLAMA_TAG" \
   https://github.com/ggml-org/llama.cpp.git "$WORK/src"
 
 BUILD="$WORK/build"
 COMMON=(
   -DCMAKE_BUILD_TYPE=Release
   -DLLAMA_CURL=OFF
+  -DLLAMA_OPENSSL=OFF # no HTTPS in the sidecar; Xenon talks http://127.0.0.1 only
   -DGGML_NATIVE=OFF
   -DLLAMA_BUILD_TESTS=OFF
   -DLLAMA_BUILD_EXAMPLES=OFF
@@ -141,6 +151,12 @@ if find "$PKG" -type f -print0 | xargs -0 otool -L 2>/dev/null | grep -q "$BUILD
   exit 1
 fi
 
+# --- hard dependency check ---------------------------------------------------
+# Every Mach-O may only depend on /usr/lib, /System, or @-paths resolving inside
+# the pack. Catches a Homebrew dylib (e.g. OpenSSL) linked but not bundled.
+HERE=$(cd "$(dirname "$0")" && pwd)
+"$HERE/check-engine-deps.sh" "$PKG"
+
 # --- ad-hoc sign every Mach-O ------------------------------------------------
 while IFS= read -r -d '' f; do
   codesign --force -s - "$f"
@@ -150,7 +166,7 @@ done < <(find "$PKG" -type f -print0 | xargs -0 file | grep 'Mach-O' | cut -d: -
 cp "$WORK/src/LICENSE" "$PKG/LICENSE"
 cat > "$PKG/VERSION" <<EOF
 xenon-engine $TAG $ARCH
-llama.cpp: https://github.com/ggml-org/llama.cpp/tree/$TAG
+llama.cpp: https://github.com/ggml-org/llama.cpp/tree/$LLAMA_TAG
 built: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
