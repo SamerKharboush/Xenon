@@ -891,7 +891,7 @@ impl XenonConfig {
             // Use one store for both migration and hydration (shared cache).
             let store = crate::hub::KeychainStore::for_migration();
             store.migrate_legacy_accounts();
-            let outcome = crate::hub::migrate_plaintext_checked(&mut cfg, &store);
+            let outcome = crate::hub::migrate_plaintext_checked(&mut cfg, store);
             for account in &outcome.failed {
                 cfg.unpersisted_secrets.insert(account.clone());
             }
@@ -900,7 +900,7 @@ impl XenonConfig {
                     log::warn!("failed to rewrite config after secret migration: {e}");
                 }
             }
-            crate::hub::hydrate(&mut cfg, &store);
+            crate::hub::hydrate(&mut cfg, store);
             cfg
         } else {
             Self::default()

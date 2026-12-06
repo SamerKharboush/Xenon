@@ -1,21 +1,29 @@
 #!/usr/bin/env bash
 # scripts/sign-app.sh <path-to-Xenon.app>
 #
-# Re-sign an ad-hoc (--sign -) Xenon.app with a *stable*, identifier-based
-# designated requirement:
+# Re-sign a Xenon.app with a *stable* designated requirement so macOS (TCC)
+# keeps Microphone / Screen Recording / Accessibility grants across rebuilds
+# and in-app updates.
 #
-#     designated => identifier "com.xenon.app"
+# Two modes:
 #
-# Why: macOS (TCC) stores Microphone / Screen Recording / Accessibility grants
-# against the app's code-signing designated requirement. A plain ad-hoc bundle
-# gets "cdhash H…" — a per-build hash — so EVERY rebuild or update looks like a
-# different app and silently loses every granted permission. Signing with an
-# identifier requirement keeps the same requirement across builds, so grants
-# survive rebuilds and in-app updates. (Users upgrading from v0.2.0, which was
-# cdhash-signed, must re-grant permissions once.)
+#   Ad-hoc (default, no XENON_SIGN_IDENTITY):
+#       designated => identifier "com.xenon.app"
+#     A plain ad-hoc signature still gets a per-build cdhash, so TCC and the
+#     Keychain "Always Allow" grant are cdhash-bound in practice and can be
+#     lost on every update. This is the offline / no-secrets fallback.
+#
+#   Stable self-signed identity (XENON_SIGN_IDENTITY set, e.g. in CI):
+#       designated => identifier "com.xenon.app" and certificate leaf = H"<sha1>"
+#     The leaf hash is stable across builds, so TCC grants and Keychain
+#     "Always Allow" survive updates. No Apple Developer ID / notarization
+#     (ADR-0007 / ADR-0012); the certificate is self-signed.
+#
+#     XENON_SIGN_IDENTITY may be a 40-hex SHA-1 fingerprint or a certificate
+#     name (resolved with `security find-certificate`). Set XENON_SIGN_KEYCHAIN
+#     to sign against a specific keychain (CI uses a temporary one).
 #
 # The entitlements plist is re-applied so audio-input + network-client stay.
-# No Developer ID / notarization (ADR-0007); this is still ad-hoc.
 set -euo pipefail
 
 usage() {
@@ -40,27 +48,70 @@ if [ ! -f "$ENTITLEMENTS" ]; then
     exit 1
 fi
 
-echo "Signing $APP (ad-hoc, identifier com.xenon.app)…"
+# --deep re-signs nested helpers (WebKit/GPU XPC bundles); --entitlements
+# re-applies the audio-input/network-client grants. No --options runtime:
+# hardened runtime was never used here, so we do not add it now.
 
-# --deep re-signs nested helpers (WebKit/GPU XPC bundles) with the same ad-hoc
-# identity; --entitlements re-applies the audio-input/network-client grants;
-# -r pins the designated requirement to the bundle identifier so TCC grants
-# survive future rebuilds.
-codesign --force --deep --sign - \
-    --entitlements "$ENTITLEMENTS" \
-    -r='designated => identifier "com.xenon.app"' \
-    "$APP"
+if [ -n "${XENON_SIGN_IDENTITY:-}" ]; then
+    # Resolve the leaf SHA-1 (uppercase hex) for the designated requirement.
+    if [[ "$XENON_SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+        LEAF="$(echo "$XENON_SIGN_IDENTITY" | tr '[:lower:]' '[:upper:]')"
+    else
+        KEYCHAIN_ARGS=()
+        [ -n "${XENON_SIGN_KEYCHAIN:-}" ] && KEYCHAIN_ARGS=(-keychain "$XENON_SIGN_KEYCHAIN")
+        LEAF="$(security find-certificate -c "$XENON_SIGN_IDENTITY" -Z "${KEYCHAIN_ARGS[@]}" 2>/dev/null \
+            | awk -F': ' '/^SHA-1/{print toupper($2); exit}')"
+        if [ -z "$LEAF" ]; then
+            echo "error: could not resolve SHA-1 for identity '$XENON_SIGN_IDENTITY'" >&2
+            exit 1
+        fi
+    fi
 
-echo "Verifying…"
-codesign --verify --deep --strict --verbose=2 "$APP"
+    DR="designated => identifier \"com.xenon.app\" and certificate leaf = H\"$LEAF\""
+    echo "Signing $APP (stable identity $XENON_SIGN_IDENTITY, leaf $LEAF)…"
 
-echo "Designated requirement:"
-codesign -dr - "$APP" 2>&1 | sed 's/^/  /'
+    KEYCHAIN_OPT=()
+    [ -n "${XENON_SIGN_KEYCHAIN:-}" ] && KEYCHAIN_OPT=(--keychain "$XENON_SIGN_KEYCHAIN")
+    codesign --force --deep --sign "$XENON_SIGN_IDENTITY" \
+        "${KEYCHAIN_OPT[@]}" \
+        --entitlements "$ENTITLEMENTS" \
+        -r="$DR" \
+        "$APP"
 
-# Fail loudly if the requirement is not the stable identifier one.
-if codesign -dr - "$APP" 2>&1 | grep -q 'designated => cdhash'; then
-    echo "error: designated requirement is still a cdhash — grants would not survive rebuilds" >&2
-    exit 1
+    echo "Verifying…"
+    codesign --verify --deep --strict --verbose=2 "$APP"
+
+    echo "Designated requirement:"
+    codesign -dr - "$APP" 2>&1 | sed 's/^/  /'
+
+    if codesign -dr - "$APP" 2>&1 | grep -q 'designated => cdhash'; then
+        echo "error: designated requirement is a cdhash — grants would not survive rebuilds" >&2
+        exit 1
+    fi
+    if ! codesign -dr - "$APP" 2>&1 | grep -qi "certificate leaf = H\"$LEAF\""; then
+        echo "error: designated requirement is missing the expected certificate leaf $LEAF" >&2
+        exit 1
+    fi
+
+    echo "OK: $APP is signed with the stable identity (leaf $LEAF) and verifies."
+else
+    echo "Signing $APP (ad-hoc, identifier com.xenon.app)…"
+    codesign --force --deep --sign - \
+        --entitlements "$ENTITLEMENTS" \
+        -r='designated => identifier "com.xenon.app"' \
+        "$APP"
+
+    echo "Verifying…"
+    codesign --verify --deep --strict --verbose=2 "$APP"
+
+    echo "Designated requirement:"
+    codesign -dr - "$APP" 2>&1 | sed 's/^/  /'
+
+    # Fail loudly if the requirement is not the stable identifier one.
+    if codesign -dr - "$APP" 2>&1 | grep -q 'designated => cdhash'; then
+        echo "error: designated requirement is still a cdhash — grants would not survive rebuilds" >&2
+        exit 1
+    fi
+
+    echo "OK: $APP is ad-hoc identifier-signed and verifies."
 fi
-
-echo "OK: $APP is identifier-signed and verifies."

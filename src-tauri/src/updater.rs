@@ -252,6 +252,89 @@ pub fn status_from(pending: Option<&PendingUpdate>, current: &str) -> UpdateStat
 const BUNDLE_ID: &str = "com.xenon.app";
 const APPLICATIONS: &str = "/Applications";
 
+/// SHA-1 of the self-signed code-signing certificate leaf ("Xenon Code
+/// Signing", ADR-0012). Public; used both to sign releases (CI) and to verify
+/// that an in-app update carries the same stable identity.
+pub const CERT_LEAF_SHA1: &str = "C9C21D7DD84676DCC1C670E78BD324E1DF92B04D";
+
+/// Extract the `certificate leaf = H"..."` SHA-1 (uppercase hex) from a
+/// `codesign -dr -` designated-requirement string, if present.
+pub fn parse_leaf_hash(dr: &str) -> Option<String> {
+    let idx = dr.find("certificate leaf")?;
+    let rest = &dr[idx..];
+    // Skip to the H"..." (or H'...') that follows.
+    let h = rest.find('H')?;
+    let after = &rest[h + 1..];
+    let quote = after.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let body = &after[quote.len_utf8()..];
+    let end = body.find(quote)?;
+    let hex = body[..end].trim();
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_uppercase())
+}
+
+/// Decide whether a downloaded bundle's designated requirement is acceptable.
+///
+/// * The running app is ad-hoc / identifier-only (`own_leaf == None`): accept
+///   the old identifier-only requirement OR identifier + the known cert leaf.
+/// * The running app is itself certificate-signed (`own_leaf == Some`): REQUIRE
+///   the downloaded bundle to carry the SAME leaf hash - no downgrade to
+///   ad-hoc, which would let a tampered release asset slip through.
+pub fn dr_acceptable(dr: &str, own_leaf: Option<&str>) -> Result<(), String> {
+    let has_id = dr.contains("identifier \"com.xenon.app\"")
+        || dr.contains("identifier 'com.xenon.app'");
+    if !has_id {
+        return Err(format!("designated requirement is not {BUNDLE_ID}: {dr}"));
+    }
+    let leaf = parse_leaf_hash(dr);
+    match own_leaf {
+        Some(own) => {
+            let own = own.to_ascii_uppercase();
+            match leaf {
+                Some(l) if l == own => Ok(()),
+                Some(l) => Err(format!(
+                    "designated requirement leaf {l} does not match the running app's leaf {own}"
+                )),
+                None => Err(
+                    "the running app is certificate-signed but the update is not (no certificate leaf)"
+                        .to_string(),
+                ),
+            }
+        }
+        None => match leaf {
+            None => Ok(()), // old identifier-only ad-hoc requirement
+            Some(l) if l.eq_ignore_ascii_case(CERT_LEAF_SHA1) => Ok(()),
+            Some(l) => Err(format!("unexpected certificate leaf {l} in designated requirement")),
+        },
+    }
+}
+
+/// The running bundle's own certificate leaf hash, or `None` when it is ad-hoc
+/// / identifier-only (or cannot be read). Checked once per verification.
+fn own_leaf_hash() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let bundle = exe.parent()?.parent()?.parent()?;
+    let out = Command::new("codesign")
+        .args(["-dr", "-"])
+        .arg(bundle)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_leaf_hash(&text)
+}
+
 /// Where an in-place install may write. `Fallback` keeps the old
 /// download-and-open behaviour (the user drags the app themselves).
 #[derive(Debug, PartialEq, Eq)]
@@ -524,9 +607,10 @@ fn verify_bundle(app: &Path, version: &str) -> Result<(), String> {
         String::from_utf8_lossy(&req.stdout),
         String::from_utf8_lossy(&req.stderr)
     );
-    if !req.status.success() || !text.contains("identifier \"com.xenon.app\"") {
-        return Err(format!("designated requirement is not {BUNDLE_ID}: {}", text.trim()));
+    if !req.status.success() {
+        return Err(format!("could not read designated requirement: {}", text.trim()));
     }
+    dr_acceptable(&text, own_leaf_hash().as_deref())?;
     Ok(())
 }
 
@@ -1419,6 +1503,55 @@ def456  Xenon_0.3.0_universal.app.zip
         let s2 = status_from(None, "0.2.0");
         assert!(!s2.available);
         assert_eq!(s2.latest_version, None);
+    }
+
+    #[test]
+    fn test_parse_leaf_hash() {
+        let dr = r#"designated => identifier "com.xenon.app" and certificate leaf = H"c9c21d7dd84676dcc1c670e78bd324e1df92b04d""#;
+        assert_eq!(
+            parse_leaf_hash(dr),
+            Some("C9C21D7DD84676DCC1C670E78BD324E1DF92B04D".to_string())
+        );
+        // Single quotes too.
+        let dr2 = "designated => identifier \"com.xenon.app\" and certificate leaf = H\"C9C21D7DD84676DCC1C670E78BD324E1DF92B04D\"";
+        assert!(parse_leaf_hash(dr2).is_some());
+        // No leaf.
+        assert_eq!(parse_leaf_hash(r#"designated => identifier "com.xenon.app""#), None);
+        assert_eq!(parse_leaf_hash("garbage"), None);
+    }
+
+    #[test]
+    fn test_dr_acceptable_identifier_only() {
+        let id_only = r#"designated => identifier "com.xenon.app""#;
+        // Running app ad-hoc: identifier-only accepted.
+        assert!(dr_acceptable(id_only, None).is_ok());
+        // Running app ad-hoc: the known cert leaf is accepted too.
+        let cert = format!(
+            r#"designated => identifier "com.xenon.app" and certificate leaf = H"{}""#,
+            CERT_LEAF_SHA1
+        );
+        assert!(dr_acceptable(&cert, None).is_ok());
+        // Wrong identifier rejected.
+        assert!(dr_acceptable(r#"designated => identifier "com.evil.app""#, None).is_err());
+        // Unknown leaf rejected when running ad-hoc.
+        let other = r#"designated => identifier "com.xenon.app" and certificate leaf = H"0000000000000000000000000000000000000000""#;
+        assert!(dr_acceptable(other, None).is_err());
+    }
+
+    #[test]
+    fn test_dr_acceptable_requires_same_leaf_when_cert_signed() {
+        let own = CERT_LEAF_SHA1;
+        let same = format!(
+            r#"designated => identifier "com.xenon.app" and certificate leaf = H"{}""#,
+            own
+        );
+        assert!(dr_acceptable(&same, Some(own)).is_ok());
+        // Downgrade to ad-hoc (identifier-only) is refused.
+        let id_only = r#"designated => identifier "com.xenon.app""#;
+        assert!(dr_acceptable(id_only, Some(own)).is_err());
+        // A different leaf is refused.
+        let other = r#"designated => identifier "com.xenon.app" and certificate leaf = H"0000000000000000000000000000000000000000""#;
+        assert!(dr_acceptable(other, Some(own)).is_err());
     }
 
     #[test]

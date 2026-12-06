@@ -12,4 +12,6 @@ GitHub release and verifying a detached Ed25519 signature against a public key c
 - The private key lives only in a CI secret / the maintainer's machine; never in the repository.
 
 Why not plain HTTPS + SHA list: anyone who can edit the release could point Xenon at arbitrary binaries
-(the engine is executable). Why not reuse codesign: the app is ad-hoc signed (ADR-0007); there is no Developer ID.
+(the engine is executable). The pack manifest is not a code-signed app, so it uses a detached Ed25519
+signature (the app's own signing is covered separately in
+[0012-self-signed-stable-identity.md](0012-self-signed-stable-identity.md)).

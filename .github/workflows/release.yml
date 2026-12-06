@@ -85,11 +85,55 @@ jobs:
         working-directory: src-tauri
         run: cargo tauri build --bundles app --target universal-apple-darwin
 
-      - name: Re-sign with stable identifier requirement
+      - name: Re-sign with stable identity requirement
+        id: re-sign
+        env:
+          XENON_SIGN_P12: ${{ secrets.XENON_SIGN_P12 }}
+          XENON_SIGN_P12_PASSWORD: ${{ secrets.XENON_SIGN_P12_PASSWORD }}
+          XENON_SIGN_SHA1: C9C21D7DD84676DCC1C670E78BD324E1DF92B04D
         run: |
           set -euo pipefail
           APP="src-tauri/target/universal-apple-darwin/release/bundle/macos/Xenon.app"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/xenon-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          USING_TEMP_KEYCHAIN=0
+          cleanup_keychain() {
+            if [ "$USING_TEMP_KEYCHAIN" = "1" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_keychain EXIT
+
+          # Secrets are passed via env, never interpolated into the shell.
+          if [ -n "${XENON_SIGN_P12:-}" ] && [ -n "${XENON_SIGN_P12_PASSWORD:-}" ]; then
+            # Create a temporary keychain holding only the signing certificate.
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            USING_TEMP_KEYCHAIN=1
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+            P12_PATH="$RUNNER_TEMP/xenon-signing.p12"
+            printf '%s' "$XENON_SIGN_P12" | base64 --decode > "$P12_PATH"
+            security import "$P12_PATH" -k "$KEYCHAIN_PATH" \
+              -P "$XENON_SIGN_P12_PASSWORD" \
+              -T /usr/bin/codesign -f pkcs12
+            security set-key-partition-list -S apple-tool:,apple:,codesign: \
+              -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            rm -f "$P12_PATH"
+
+            # Add the temp keychain to this job's search list (restore first).
+            ORIG_KEYCHAINS="$(security list-keychains -d user | tr -d '"' | sed 's/^ *//' | tr '\n' ' ')"
+            security list-keychains -d user -s $ORIG_KEYCHAINS "$KEYCHAIN_PATH"
+
+            export XENON_SIGN_IDENTITY="${XENON_SIGN_SHA1}"
+            export XENON_SIGN_KEYCHAIN="$KEYCHAIN_PATH"
+          else
+            echo "::warning::XENON_SIGN_P12 / XENON_SIGN_P12_PASSWORD not set — falling back to ad-hoc signing (TCC grants may not survive updates)."
+          fi
+
           scripts/sign-app.sh "$APP"
+
           echo "--- designated requirement ---"
           codesign -dr - "$APP" 2>&1 | tail -1
 

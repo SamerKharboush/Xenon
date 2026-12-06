@@ -2,8 +2,10 @@
 
 Xenon ships as a universal (Intel + Apple Silicon) `.dmg`, built by GitHub
 Actions and published to [GitHub Releases](https://github.com/SamerKharboush/Xenon/releases).
-The build is ad-hoc signed / unsigned (ADR-0007); users bypass Gatekeeper with
-right-click → Open on first launch.
+The build is signed with a **stable self-signed identity** when the signing
+secrets are configured, and **ad-hoc** otherwise (ADR-0007, ADR-0012); it is
+never notarized, so users bypass Gatekeeper with right-click → Open on first
+launch. See [Code signing](#code-signing).
 
 ## Versioning
 
@@ -34,10 +36,12 @@ match it. The release workflow **fails** if a tag's version differs from
     The push of `v*` triggers `.github/workflows/release.yml`, which:
 
     1. builds the universal app bundle (`cargo tauri build --bundles app`);
-    2. re-signs it with `scripts/sign-app.sh` — ad-hoc, but with a stable
-       `designated => identifier "com.xenon.app"` requirement so macOS TCC keeps
-       the Microphone / Screen Recording / Accessibility grants across rebuilds
-       (a cdhash signature loses them on every build);
+    2. re-signs it with `scripts/sign-app.sh` — stable self-signed identity
+       (`designated => identifier "com.xenon.app" and certificate leaf = H"…"`)
+       when `XENON_SIGN_P12` / `XENON_SIGN_P12_PASSWORD` secrets are set, so
+       macOS TCC **and** Keychain "Always Allow" survive updates; otherwise
+       ad-hoc with `designated => identifier "com.xenon.app"` (a cdhash
+       signature loses grants on every build);
     3. packages the signed app into `Xenon_<ver>_universal.dmg` with
        `scripts/make-dmg.sh` (background + drag-to-Applications layout);
     4. zips the `.app` (`ditto -c -k --keepParent`, signature preserved),
@@ -67,6 +71,41 @@ match it. The release workflow **fails** if a tag's version differs from
 the tag from `tauri.conf.json` and creates the release for that version. Use
 this only to rebuild a release (e.g. after a CI flake) — do not use it to
 publish a version that was never tagged.
+
+## Code signing
+
+Releases are signed with a **stable self-signed code-signing certificate**
+(CN "Xenon Code Signing", leaf SHA-1
+`C9C21D7DD84676DCC1C670E78BD324E1DF92B04D`) — no Apple Developer ID, still not
+notarized (ADR-0012). The stable leaf keeps TCC grants (Screen Recording,
+Accessibility, Microphone) and Keychain "Always Allow" across updates.
+
+The **private key never enters the repo**. Configure two repository secrets
+(Settings → Secrets and variables → Actions):
+
+- `XENON_SIGN_P12` — base64 of the PKCS#12 bundle (cert + private key).
+- `XENON_SIGN_P12_PASSWORD` — the PKCS#12 password.
+
+`release.yml` imports them into a throwaway keychain, signs, and deletes the
+keychain in an `always()` step. **If either secret is absent the build falls
+back to ad-hoc signing** with a warning — forks and local builds need no
+certificate. To sign locally with the identity:
+
+```bash
+export XENON_SIGN_IDENTITY=C9C21D7DD84676DCC1C670E78BD324E1DF92B04D  # or the cert name
+export XENON_SIGN_KEYCHAIN=build.keychain   # optional
+scripts/sign-app.sh src-tauri/target/release/bundle/macos/Xenon.app
+```
+
+The in-app updater accepts a downloaded bundle signed either the old ad-hoc way
+(identifier only) or with the leaf above; once the running app is itself
+cert-signed it requires the same leaf (no downgrade to ad-hoc).
+
+> **One-time re-grant:** moving a user from an ad-hoc-signed build (≤ the last
+> ad-hoc release) to the first cert-signed build invalidates their existing
+> TCC and Keychain grants **once**. They re-grant Microphone / Screen Recording
+> / Accessibility and click "Always Allow" once more; after that, grants
+> persist across updates.
 
 ## What gets published
 

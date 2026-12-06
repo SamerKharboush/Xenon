@@ -510,27 +510,31 @@ mod tests {
         assert!(err.contains("placeholder"), "{err}");
     }
 
+    /// Task 8: the committed `assets/manifest.pub` must parse as a valid
+    /// Ed25519 verifying key (not a placeholder).
     #[test]
-    fn placeholder_pubkey_fails_closed() {
-        // The shipped placeholder must not parse as a key.
-        assert!(manifest_pubkey().is_none());
-        let (sk, _vk) = test_keypair();
-        let raw = manifest_json(2);
-        let _sig = sign(&sk, &raw);
-        // Even a correctly signed manifest cannot be verified without a key.
-        assert!(load_cached().is_none());
-        let outcome = check_remote_blocking_no_key();
-        assert_eq!(outcome, CheckOutcome::NoKey);
-        assert!(outcome.message().contains("no manifest key configured"));
+    fn committed_manifest_pub_is_valid_ed25519_key() {
+        let key = manifest_pubkey();
+        assert!(key.is_some(), "committed manifest.pub must parse as a valid Ed25519 key");
     }
 
-    /// `check_remote` is async and must never touch the network in tests;
-    /// the no-key path returns before any fetch, so drive it on a runtime.
-    fn check_remote_blocking_no_key() -> CheckOutcome {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(check_remote(true))
+    /// Task 8: bundled manifest serial has been bumped.
+    #[test]
+    fn bundled_manifest_serial_is_two() {
+        assert_eq!(bundled_manifest().serial, 2);
+    }
+
+    #[test]
+    fn test_signature_not_matching_committed_key_fails_closed() {
+        // The committed key is real now, so a manifest signed by a throwaway
+        // test key must NOT verify (fail closed) - and no cache is written.
+        let (sk, _vk) = test_keypair();
+        let raw = manifest_json(2);
+        let sig = sign(&sk, &raw);
+        let key = manifest_pubkey().expect("committed key parses");
+        let err = verify_signed_manifest(&raw, &sig, &key, 1, 0, KNOWN_SCHEMA).unwrap_err();
+        assert!(err.contains("signature"), "{err}");
+        assert!(load_cached().is_none());
     }
 
     #[test]

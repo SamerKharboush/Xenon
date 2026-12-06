@@ -1576,7 +1576,7 @@ mod tests {
     fn manifest_is_complete_and_real() {
         let man = bundled_manifest();
         assert_eq!(man.schema, 2);
-        assert_eq!(man.serial, 1);
+        assert_eq!(man.serial, 2);
         assert!(!man.engine.tag.is_empty());
         assert!(man.engine.assets.contains_key("arm64"));
         assert!(man.engine.assets.contains_key("x86_64"));

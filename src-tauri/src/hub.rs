@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -79,11 +79,24 @@ struct MacBackend;
 #[derive(Default)]
 struct MemBackend {
     blob: Mutex<Option<String>>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl MemBackend {
+    /// Backend preloaded with *blob*, counting `load` calls.
+    fn with_blob(blob: &str) -> Self {
+        Self {
+            blob: Mutex::new(Some(blob.to_string())),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
 }
 
 #[cfg(test)]
 impl KeychainBackend for MemBackend {
     fn load(&self) -> Result<Option<String>, String> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.blob.lock().unwrap().clone())
     }
     fn store(&self, json: &str) -> Result<(), String> {
@@ -146,7 +159,21 @@ impl KeychainBackend for MacBackend {
 pub struct KeychainStore {
     backend: Arc<dyn KeychainBackend>,
     fallback: PathBuf,
-    cache: Mutex<Option<HashMap<String, String>>>,
+    cache: Mutex<CacheState>,
+}
+
+/// In-process cache state for the single Keychain item.
+///
+/// `Denied` is the back-off state: after the user clicks Deny (or the read
+/// fails for any reason) we must NOT re-read on every call — for an ad-hoc
+/// app each read can re-trigger the "enter password" prompt. We keep the
+/// error and surface it (with one clear message) without touching the
+/// Keychain again for the life of the process. A failed read is never cached
+/// as an empty map, so `Err` semantics are preserved.
+enum CacheState {
+    Unread,
+    Loaded(HashMap<String, String>),
+    Denied(String),
 }
 
 impl KeychainStore {
@@ -154,12 +181,13 @@ impl KeychainStore {
         Self {
             backend,
             fallback,
-            cache: Mutex::new(None),
+            cache: Mutex::new(CacheState::Unread),
         }
     }
 
     /// Store used by `XenonConfig::load` to migrate + hydrate in one pass.
-    pub fn for_migration() -> Self {
+    /// Returns the process-wide singleton so the Keychain is read at most once.
+    pub fn for_migration() -> &'static KeychainStore {
         Self::default_store()
     }
 
@@ -170,46 +198,63 @@ impl KeychainStore {
         path
     }
 
-    /// Default store: real Keychain in production, in-memory fake in tests.
+    /// Default store: a process-wide singleton (real Keychain in production,
+    /// in-memory fake in tests). A single instance means the Keychain item is
+    /// read at most ONCE per process; the cache is kept in sync on set/delete.
     /// Tests that explicitly need the real backend must use `#[ignore]` and
     /// construct it directly with a throwaway account name.
-    fn default_store() -> Self {
-        #[cfg(test)]
-        {
-            Self::with_backend(Arc::new(MemBackend::default()), Self::fallback_path())
-        }
-        #[cfg(not(test))]
-        {
-            Self::with_backend(Arc::new(MacBackend), Self::fallback_path())
-        }
+    fn default_store() -> &'static KeychainStore {
+        static STORE: OnceLock<KeychainStore> = OnceLock::new();
+        STORE.get_or_init(|| {
+            #[cfg(test)]
+            {
+                KeychainStore::with_backend(Arc::new(MemBackend::default()), Self::fallback_path())
+            }
+            #[cfg(not(test))]
+            {
+                KeychainStore::with_backend(Arc::new(MacBackend), Self::fallback_path())
+            }
+        })
     }
 
     /// Read the full key map, caching the decoded result for the process.
     ///
     /// `Err` on a real read failure (not NoEntry): callers must not overwrite
     /// data they could not read. `Ok(empty)` means "nothing stored yet".
+    /// After a failure the store backs off (`Denied`) and returns the same
+    /// `Err` without re-reading, so a Deny cannot cause a prompt loop.
     fn read_all(&self) -> Result<HashMap<String, String>, String> {
         let mut guard = self.cache.lock().unwrap();
-        if let Some(map) = guard.as_ref() {
-            return Ok(map.clone());
+        match &*guard {
+            CacheState::Loaded(map) => return Ok(map.clone()),
+            CacheState::Denied(msg) => return Err(msg.clone()),
+            CacheState::Unread => {}
         }
-        match self.backend.load()? {
-            Some(json) => match serde_json::from_str::<HashMap<String, String>>(&json) {
+        match self.backend.load() {
+            Ok(Some(json)) => match serde_json::from_str::<HashMap<String, String>>(&json) {
                 Ok(map) => {
-                    *guard = Some(map.clone());
+                    *guard = CacheState::Loaded(map.clone());
                     Ok(map)
                 }
                 Err(e) => Err(format!("keychain JSON decode failed: {e}")),
             },
-            None => {
-                *guard = Some(HashMap::new());
+            Ok(None) => {
+                *guard = CacheState::Loaded(HashMap::new());
                 Ok(HashMap::new())
+            }
+            Err(e) => {
+                let msg = format!("keychain read failed ({e})");
+                log::warn!(
+                    "{msg}; Xenon couldn't read its saved keys — click Always Allow next time"
+                );
+                *guard = CacheState::Denied(msg.clone());
+                Err(msg)
             }
         }
     }
 
     fn write_cache(&self, map: HashMap<String, String>) {
-        *self.cache.lock().unwrap() = Some(map);
+        *self.cache.lock().unwrap() = CacheState::Loaded(map);
     }
 
     /// Migrate legacy per-account Keychain items into the single JSON blob.
@@ -870,6 +915,7 @@ mod tests {
     /// to fail `load` (simulating a Deny) and records `store` calls.
     struct FakeBackend {
         inner: Mutex<FakeState>,
+        loads: std::sync::atomic::AtomicUsize,
     }
     struct FakeState {
         blob: Option<String>,
@@ -886,6 +932,7 @@ mod tests {
                     store_fails: false,
                     stores: Vec::new(),
                 }),
+                loads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
         fn failing() -> Self {
@@ -896,6 +943,7 @@ mod tests {
                     store_fails: false,
                     stores: Vec::new(),
                 }),
+                loads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
         /// Reads succeed but writes fail (Keychain full/locked).
@@ -907,11 +955,16 @@ mod tests {
                     store_fails: true,
                     stores: Vec::new(),
                 }),
+                loads: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+        fn load_count(&self) -> usize {
+            self.loads.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
     impl KeychainBackend for FakeBackend {
         fn load(&self) -> Result<Option<String>, String> {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let st = self.inner.lock().unwrap();
             if st.load_fails {
                 Err("user denied keychain access".into())
@@ -975,11 +1028,46 @@ mod tests {
         store.read_all().unwrap();
         store.read_all().unwrap();
         store.read_all().unwrap();
-        let st = backend.inner.lock().unwrap();
-        // FakeBackend records stores, not loads; but with an empty blob the
-        // cache is populated on the first read and served thereafter. We can
-        // at least assert repeated reads don't error and return empty.
-        assert!(st.stores.is_empty());
+        assert_eq!(backend.load_count(), 1, "cache must serve reads after the first");
+    }
+
+    /// Task 1: N `get` calls on one store read the Keychain at most once.
+    #[test]
+    fn test_n_gets_load_keychain_once() {
+        let backend = Arc::new(MemBackend::with_blob(r#"{"A":"sk-a"}"#));
+        let store = KeychainStore::with_backend(backend.clone(), temp_fallback());
+        for _ in 0..5 {
+            assert_eq!(store.get("A").as_deref(), Some("sk-a"));
+        }
+        assert_eq!(
+            backend.loads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "5 gets must trigger exactly 1 backend load"
+        );
+    }
+
+    /// Task 1: the production store is a process-wide singleton.
+    #[test]
+    fn test_default_store_is_singleton() {
+        let a = KeychainStore::default_store() as *const KeychainStore;
+        let b = KeychainStore::default_store() as *const KeychainStore;
+        assert_eq!(a, b, "default_store must return one shared instance");
+    }
+
+    /// Task 1: after a denied read the store backs off — repeated gets return
+    /// the error without re-reading the Keychain (no prompt loop).
+    #[test]
+    fn test_denied_read_backs_off() {
+        let backend = Arc::new(FakeBackend::failing());
+        let store = KeychainStore::with_backend(backend.clone(), temp_fallback());
+        assert!(store.get("A").is_none());
+        assert!(store.get("A").is_none());
+        assert!(store.get("B").is_none());
+        assert_eq!(
+            backend.load_count(),
+            1,
+            "a denied read must not be retried on every call"
+        );
     }
 
     /// R1: fallback file is created atomically with mode 0600.

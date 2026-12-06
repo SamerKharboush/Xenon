@@ -39,6 +39,12 @@
         }
         .status-ok { background: rgba(120, 200, 120, 0.25); color: #2a7a2a; }
         .status-missing { background: rgba(255, 120, 120, 0.25); color: #a02020; }
+        .perm-hint {
+            margin-top: 8px;
+            font-size: 12px;
+            color: #a06a20;
+            line-height: 1.5;
+        }
         .open-settings-btn {
             margin-top: 10px;
             padding: 8px 18px;
@@ -152,6 +158,7 @@
                 <span id="status-accessibility" class="status-badge status-missing">Checking…</span><br>
                 <button class="open-settings-btn" id="request-accessibility" onclick="requestPermission('accessibility')">Request</button>
                 <button class="open-settings-btn" onclick="openSettings('accessibility')">Open Settings</button>
+                <div class="perm-hint" id="hint-accessibility" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
             </div>
         </div>
 
@@ -163,6 +170,7 @@
                 <span id="status-screen" class="status-badge status-missing">Checking…</span><br>
                 <button class="open-settings-btn" id="request-screen" onclick="requestPermission('screen')">Request</button>
                 <button class="open-settings-btn" onclick="openSettings('screen')">Open Settings</button>
+                <div class="perm-hint" id="hint-screen" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
             </div>
         </div>
 
@@ -184,6 +192,7 @@
                 <span id="status-microphone" class="status-badge status-missing">Required for voice</span><br>
                 <button class="open-settings-btn" id="request-microphone" onclick="requestPermission('microphone')">Request</button>
                 <button class="open-settings-btn" onclick="openSettings('microphone')">Open Settings</button>
+                <div class="perm-hint" id="hint-microphone" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
             </div>
         </div>
 
@@ -263,16 +272,21 @@
     <script>
         const { invoke } = window.__TAURI__.core;
 
-        function setStatus(id, entry, okText, missingText) {
+        function setStatus(id, entry, okText, missingText, hintId) {
             const el = document.getElementById(id);
             const granted = entry ? entry.granted : false;
+            const hint = hintId ? document.getElementById(hintId) : null;
             if (granted) {
                 el.textContent = okText;
                 el.className = 'status-badge status-ok';
+                if (hint) hint.hidden = true;
             } else {
                 const state = entry && entry.state ? entry.state : 'not-granted';
                 el.textContent = missingText.replace('{state}', state);
                 el.className = 'status-badge status-missing';
+                // Not granted but the user says it is on: macOS may hold a
+                // stale entry from an older, differently-signed build.
+                if (hint) hint.hidden = false;
             }
         }
 
@@ -281,14 +295,14 @@
         async function checkPermissions() {
             try {
                 const perms = await invoke('get_permissions');
-                setStatus('status-accessibility', perms.accessibility, '✓ Granted', '✗ Not granted');
-                setStatus('status-screen', perms.screenRecording, '✓ Granted', '✗ Not granted');
+                setStatus('status-accessibility', perms.accessibility, '✓ Granted', '✗ Not granted', 'hint-accessibility');
+                setStatus('status-screen', perms.screenRecording, '✓ Granted', '✗ Not granted', 'hint-screen');
                 // Input Monitoring is optional / not needed; show a static label.
                 (function () {
                     const el = document.getElementById('status-input');
                     if (el) { el.textContent = 'Not needed'; el.className = 'status-badge status-ok'; }
                 })();
-                setStatus('status-microphone', perms.microphone, '✓ Granted', '✗ {state}');
+                setStatus('status-microphone', perms.microphone, '✓ Granted', '✗ {state}', 'hint-microphone');
 
                 allGranted = perms.accessibility.granted && perms.screenRecording.granted && perms.microphone.granted;
                 maybeAutoClose();

@@ -1,7 +1,7 @@
 {
   "//": "Local pack manifest v2 (docs/specs/local-pack.md §3). Single source of truth: engine + every downloadable component. engine::manifest() derives its model list from the kind=reflex components below. sha256/size for voice files cross-checked against the Hugging Face LFS oids; the Kokoro tarball was hashed from the GitHub release asset.",
   "schema": 2,
-  "serial": 1,
+  "serial": 2,
   "issued": "2026-12-05",
   "engine": {
     "tag": "b12977",
