@@ -74,7 +74,7 @@ pub struct Turn {
 
 /// Path to the routing log.
 pub fn log_path() -> PathBuf {
-    crate::config::config_base().join("logs").join("reflex.jsonl")
+    crate::config::app_data_dir().join("logs").join("reflex.jsonl")
 }
 
 /// True when *text* starts with a correction cue (case-insensitive). The cue
