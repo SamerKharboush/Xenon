@@ -1,6 +1,6 @@
 [package]
 name = "xenon"
-version = "0.3.6"
+version = "0.3.7"
 description = "Xenon - lightweight local-first desktop companion for macOS"
 authors = ["Xenon contributors"]
 license = "MIT"
