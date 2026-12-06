@@ -126,6 +126,11 @@ release, so the engine can be upgraded without shipping a new DMG.
 Cut an engine release:
 
 1. Pick a llama.cpp build tag `>= b11960` (LFM3 support), e.g. `b12977`.
+   Append `-rN` for a re-build of the same llama.cpp tag, e.g. `b12977-r2`:
+   the `-rN` suffix only namespaces the artifact names
+   (`xenon-engine-b12977-r2-<arch>.tar.gz`) and is stripped for the git clone,
+   so a fix that does not change the llama.cpp revision can still be published
+   under a fresh name.
 2. Either push a tag `engine-<tag>` (builds + smoke-tests + publishes), or run
    the **Engine pack** workflow via *workflow_dispatch* with the `llama_tag`
    input to build and smoke-test without publishing:
@@ -140,7 +145,15 @@ Cut an engine release:
    job runs `scripts/build-engine.sh` then `scripts/smoke-engine.sh` (starts
    the packed server on a free loopback port with a pinned Qwen3-0.6B GGUF and
    asserts a tool call).
-4. On a tag push, both `xenon-engine-<tag>-<arch>.tar.gz` files and their
+4. **Dependency check.** Both scripts run `scripts/check-engine-deps.sh`, which
+   fails the build if any Mach-O in the pack links anything other than
+   `/usr/lib/*`, `/System/*`, or an `@rpath`/`@loader_path`/`@executable_path`
+   entry that resolves inside the pack. This is what stops a `llama-server`
+   that links Homebrew OpenSSL (`/usr/local/opt/openssl@3/…`) without bundling
+   it — such a pack launches on the CI runner but not on a Mac without Homebrew.
+   The build also sets `-DLLAMA_OPENSSL=OFF` (and `-DLLAMA_CURL=OFF`): the
+   sidecar only ever serves `http://127.0.0.1`, so it needs no TLS.
+5. On a tag push, both `xenon-engine-<tag>-<arch>.tar.gz` files and their
    `.sha256` are attached to the `engine-<tag>` release.
 
 Local rebuild + smoke (macOS):

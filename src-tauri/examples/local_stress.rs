@@ -96,9 +96,15 @@ mod ui {
 mod runtime {
     /// Only named in `voice.rs` command bodies we never call.
     pub struct Runtime;
+    /// Stub TTS handle: `pack.rs::speak` calls `tts_handle().speak(..)`.
+    pub struct TtsStub;
+    impl TtsStub {
+        pub fn speak(&self, _text: &str) -> anyhow::Result<()> { Ok(()) }
+    }
     impl Runtime {
         pub fn preview_system(&self, _voice: &str, _text: &str) -> anyhow::Result<()> { Ok(()) }
         pub fn preview_neural(&self, _text: &str, _speaker: Option<u32>, _speed: Option<f32>) -> anyhow::Result<()> { Ok(()) }
+        pub fn tts_handle(&self) -> TtsStub { TtsStub }
     }
 }
 
