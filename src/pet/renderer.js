@@ -657,12 +657,41 @@ class Renderer {
         const w = 140;
         const h = items.length * 26 + 8;
 
+        // Liquid Glass material for the in-pet menu (navigation layer only).
+        const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-transparency: reduce)').matches;
+        const base = reduce ? (dark ? '#26232a' : '#fffdf7')
+            : (dark ? 'rgba(38,35,42,0.72)' : 'rgba(255,255,255,0.72)');
+        const border = reduce ? (dark ? 'rgba(255,255,255,0.35)' : 'rgba(0,0,0,0.25)')
+            : (dark ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.65)');
+        const ink = dark ? '#f3eaf0' : '#3a2b34';
+        const hover = dark ? 'rgba(255,122,161,0.28)' : 'rgba(255,122,161,0.18)';
+
         ctx.save();
-        ctx.fillStyle = 'rgba(255, 247, 236, 0.98)';
-        roundRect(ctx, mx, my, w, h, 10);
+        ctx.shadowColor = 'rgba(0,0,0,0.20)';
+        ctx.shadowBlur = 12;
+        ctx.shadowOffsetY = 3;
+        ctx.fillStyle = base;
+        roundRect(ctx, mx, my, w, h, 12);
         ctx.fill();
-        ctx.strokeStyle = 'rgba(255, 122, 161, 0.5)';
+        ctx.restore();
+
+        // specular highlight (static)
+        if (!reduce) {
+            ctx.save();
+            roundRect(ctx, mx, my, w, h, 12);
+            ctx.clip();
+            const grad = ctx.createLinearGradient(0, my, 0, my + h * 0.55);
+            grad.addColorStop(0, dark ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.5)');
+            grad.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(mx, my, w, h * 0.55);
+            ctx.restore();
+        }
+
+        ctx.strokeStyle = border;
         ctx.lineWidth = 1;
+        roundRect(ctx, mx + 0.5, my + 0.5, w - 1, h - 1, 12);
         ctx.stroke();
 
         ctx.font = '12px -apple-system, BlinkMacSystemFont, sans-serif';
@@ -670,14 +699,14 @@ class Renderer {
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
             if (i === this.menuHovered) {
-                ctx.fillStyle = 'rgba(255, 122, 161, 0.18)';
-                ctx.fillRect(mx + 4, item.y, w - 8, 22);
+                ctx.fillStyle = hover;
+                roundRect(ctx, mx + 4, item.y, w - 8, 22, 7);
+                ctx.fill();
             }
-            ctx.fillStyle = '#3a2b34';
+            ctx.fillStyle = ink;
             ctx.textAlign = 'left';
             ctx.fillText(item.label, mx + 12, item.y + 11);
         }
-        ctx.restore();
     }
 
     drawFallback(ctx, cx, top, size) {

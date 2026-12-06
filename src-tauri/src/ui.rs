@@ -169,6 +169,33 @@ pub async fn update_config(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn parse_macos_major_version(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_major_version() -> Option<u32> {
+    let output = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_macos_major_version(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+/// Native Liquid Glass on macOS 26+, visual-effect vibrancy elsewhere.
+#[cfg(target_os = "macos")]
+fn native_window_effect() -> tauri::window::Effect {
+    if macos_major_version().is_some_and(|major| major >= 26) {
+        tauri::window::Effect::LiquidGlassRegular
+    } else {
+        tauri::window::Effect::UnderWindowBackground
+    }
+}
+
 /// Settings window, created on demand.
 ///
 /// Keeping it out of `tauri.conf.json` means no second WebContent process
@@ -182,17 +209,32 @@ pub fn show_settings<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(),
         window.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(
+    let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         "settings",
         tauri::WebviewUrl::App("settings.html".into()),
     )
     .title("Xenon Settings")
-    .inner_size(650.0, 750.0)
+    .inner_size(760.0, 800.0)
+    .min_inner_size(480.0, 480.0)
     .resizable(true)
     .decorations(true)
-    .build()
-    .map_err(|e| e.to_string())?;
+    .transparent(true)
+    .shadow(true)
+    .title_bar_style(tauri::TitleBarStyle::Overlay)
+    .hidden_title(true);
+    // Native macOS vibrancy behind the glass control layer. Requires transparent.
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.effects(
+            tauri::window::EffectsBuilder::new()
+                .effect(native_window_effect())
+                .state(tauri::window::EffectState::FollowsWindowActiveState)
+                .radius(12.0)
+                .build(),
+        );
+    }
+    builder.build().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -216,17 +258,31 @@ pub fn show_onboarding<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(
         window.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(
+    let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         "onboarding",
         tauri::WebviewUrl::App("onboarding.html".into()),
     )
     .title("Xenon — Permission Setup")
-    .inner_size(520.0, 440.0)
-    .resizable(false)
+    .inner_size(520.0, 560.0)
+    .min_inner_size(480.0, 420.0)
+    .resizable(true)
     .decorations(true)
-    .build()
-    .map_err(|e| e.to_string())?;
+    .transparent(true)
+    .shadow(true)
+    .title_bar_style(tauri::TitleBarStyle::Overlay)
+    .hidden_title(true);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.effects(
+            tauri::window::EffectsBuilder::new()
+                .effect(native_window_effect())
+                .state(tauri::window::EffectState::FollowsWindowActiveState)
+                .radius(12.0)
+                .build(),
+        );
+    }
+    builder.build().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -356,6 +412,14 @@ mod tests {
         let (tx, _rx) = async_channel::bounded(4);
         let state = AppState::new(tx);
         assert!(matches!(state.current_state, PetState::Idle));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_major_version_parse() {
+        assert_eq!(parse_macos_major_version("26.0.1\n"), Some(26));
+        assert_eq!(parse_macos_major_version("15.8"), Some(15));
+        assert_eq!(parse_macos_major_version("bad"), None);
     }
 
     /// Ticket 09: window config must stay transparent, frameless, always-on-top.

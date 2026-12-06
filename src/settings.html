@@ -4,219 +4,43 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Xenon Settings</title>
-    <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-            background: linear-gradient(160deg, #fffdf7 0%, #fff1e0 100%);
-            color: #3a2b34;
-            padding: 20px;
-            min-height: 100vh;
-        }
-
-        .container {
-            max-width: 650px;
-            margin: 0 auto;
-        }
-
-        h1 {
-            font-size: 24px;
-            margin-bottom: 20px;
-            color: #ff7aa1;
-        }
-
-        .section {
-            background: rgba(255, 255, 255, 0.75);
-            border-radius: 12px;
-            padding: 20px;
-            margin-bottom: 20px;
-            border: 1px solid rgba(255, 170, 190, 0.35);
-        }
-
-        .section h2 {
-            font-size: 16px;
-            margin-bottom: 15px;
-            color: #ff7aa1;
-        }
-
-        .field {
-            margin-bottom: 15px;
-        }
-
-        .field label {
-            display: block;
-            margin-bottom: 5px;
-            font-size: 14px;
-            color: #6a5a6a;
-        }
-
-        .field input,
-        .field textarea,
-        .field select {
-            width: 100%;
-            padding: 10px;
-            background: #ffffff;
-            border: 1px solid #e7d1da;
-            border-radius: 8px;
-            color: #3a2b34;
-            font-size: 14px;
-            font-family: inherit;
-        }
-
-        .field textarea {
-            min-height: 100px;
-            resize: vertical;
-        }
-
-        .field input:focus,
-        .field textarea:focus,
-        .field select:focus {
-            outline: none;
-            border-color: #ff8aa6;
-        }
-
-        .checkbox-field {
-            display: flex;
-            align-items: center;
-            margin-bottom: 15px;
-        }
-
-        .checkbox-field input[type="checkbox"] {
-            width: auto;
-            margin-right: 10px;
-        }
-
-        .checkbox-field label {
-            margin-bottom: 0;
-        }
-
-        .button-group {
-            display: flex;
-            gap: 10px;
-            justify-content: flex-end;
-        }
-
-        button {
-            padding: 10px 20px;
-            border: none;
-            border-radius: 999px;
-            font-size: 14px;
-            cursor: pointer;
-            font-family: inherit;
-            transition: all 0.2s;
-            min-height: 32px;
-        }
-
-        button.primary {
-            background: #ff7aa1;
-            color: #ffffff;
-        }
-
-        button.primary:hover {
-            background: #ff5a85;
-        }
-
-        button.secondary {
-            background: rgba(255, 255, 255, 0.8);
-            color: #3a2b34;
-            border: 1px solid #e7d1da;
-        }
-
-        button.secondary:hover {
-            background: rgba(255, 255, 255, 1);
-        }
-
-        .hint {
-            font-size: 12px;
-            color: #9a8a9a;
-            margin-top: 5px;
-        }
-
-        .perm-hint {
-            font-size: 12px;
-            color: #a06a20;
-            margin-top: 5px;
-            line-height: 1.5;
-        }
-
-        /* Provider profile cards */
-        .profile-card {
-            background: rgba(255, 245, 250, 0.9);
-            border-radius: 10px;
-            padding: 16px;
-            margin-bottom: 12px;
-            border: 1px solid rgba(255, 170, 190, 0.4);
-        }
-        .profile-card .field { margin-bottom: 10px; }
-        .profile-card .field label { font-size: 13px; }
-        .profile-card .field input { padding: 8px; font-size: 13px; }
-        .profile-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            margin-bottom: 12px;
-        }
-        .profile-header h3 { font-size: 14px; color: #6a5a6a; }
-        .profile-actions { display: flex; gap: 6px; }
-        .profile-actions button { padding: 4px 10px; font-size: 12px; min-height: 24px; }
-        .btn-sm { padding: 4px 10px; font-size: 12px; min-height: 24px; }
-
-        .add-profile-btn {
-            padding: 8px 16px;
-            font-size: 13px;
-            background: rgba(255, 255, 255, 0.8);
-            border: 1px dashed #ff8aa6;
-            color: #ff7aa1;
-            border-radius: 8px;
-            cursor: pointer;
-            font-family: inherit;
-            width: 100%;
-            margin-top: 4px;
-        }
-        .add-profile-btn:hover { background: rgba(255, 240, 245, 0.9); }
-
-        .profile-row {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin-bottom: 6px;
-            font-size: 13px;
-        }
-        .profile-row .order-btn { cursor: pointer; font-size: 16px; opacity: 0.5; }
-        .profile-row .order-btn:hover { opacity: 1; }
-
-        .perm-section {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: 12px 0;
-        }
-        .perm-section .perm-label { font-size: 14px; color: #3a2b34; }
-        .perm-section .perm-desc { font-size: 12px; color: #9a8a9a; margin-top: 2px; }
-        .update-row { display: flex; gap: 8px; flex-wrap: wrap; }
-        .pack-table-wrap { overflow-x: auto; max-width: 100%; }
-        .pack-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-        .pack-table th, .pack-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border, #e6ddd1); vertical-align: top; }
-        .pack-table th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
-        .pack-name { font-weight: 700; }
-        .pack-sub { display: block; font-size: 0.78rem; opacity: 0.8; margin-top: 2px; }
-        .pack-status-installed { color: #2f7d3a; font-weight: 700; }
-        .pack-status-missing { opacity: 0.8; }
-        .pack-status-update { color: #a34a2a; font-weight: 700; }
-        .button-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-        .pack-progress { margin-top: 8px; font-weight: 600; }
-    </style>
+    <link rel="stylesheet" href="glass.css">
+    <link rel="stylesheet" href="settings.css">
 </head>
 <body>
-    <div class="container">
-        <h1>Xenon Settings</h1>
+    <div class="app-shell" data-glass-app>
+        <!-- Liquid Glass chrome: sticky glass toolbar, draggable; traffic lights kept. -->
+        <header class="toolbar glass" id="settings-toolbar" data-tauri-drag-region role="toolbar" aria-label="Settings toolbar">
+            <div class="toolbar-title" data-tauri-drag-region>
+                <h1 id="settings-title" data-tauri-drag-region>Identity</h1>
+            </div>
+            <div class="toolbar-spacer" data-tauri-drag-region></div>
+            <div class="toolbar-actions">
+                <span class="save-state hint" id="save-state" role="status" aria-live="polite"></span>
+                <span class="hint" id="settings-status" style="margin-bottom:0; min-height:18px;"></span>
+                <button class="secondary btn-sm" id="cancel" type="button">Cancel</button>
+                <button class="primary btn-sm" id="save" type="button">Save Settings</button>
+            </div>
+        </header>
 
-        <div class="section">
+        <div class="shell-body">
+            <!-- Floating glass sidebar: section list + client-side search filter. -->
+            <aside class="sidebar glass" id="settings-sidebar" aria-label="Sections">
+                <div class="sidebar-search">
+                    <label class="section-header" for="settings-search">Search</label>
+                    <input type="search" id="settings-search" placeholder="Search settings" autocomplete="off" spellcheck="false" aria-label="Filter sections">
+                </div>
+                <nav class="sidebar-nav" id="settings-nav" aria-label="Settings sections"></nav>
+            </aside>
+
+            <!-- Narrow layout: sidebar collapses to a top segmented bar. -->
+            <div class="sidebar-compact">
+                <div class="segmented" id="settings-nav-compact" role="tablist" aria-label="Settings sections"></div>
+            </div>
+
+            <main class="content" id="settings-content">
+
+        <div class="section" data-section data-title="Identity">
             <h2>Identity</h2>
             <div class="field">
                 <label for="pet_name">Pet Name</label>
@@ -230,7 +54,7 @@
             </div>
         </div>
 
-        <div class="section" id="providers-section">
+        <div class="section" data-section data-title="AI Provider Hub" id="providers-section">
             <h2>AI Provider Hub</h2>
             <div class="hint" style="margin-bottom:12px;">Configure one or more OpenAI-compatible endpoints. The primary provider is tried first; if it fails (connection error, timeout, 5xx), Xenon falls back to the next profile in the order below.</div>
 
@@ -240,7 +64,7 @@
             <div class="hint" id="detect-status"></div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Agent Models &amp; Permissions">
             <h2>Agent Models &amp; Permissions</h2>
             <div class="hint" style="margin-bottom:12px;">Choose which profile plays each role. Leave a role on "Default" to use the primary profile. Local models without native tool calling still work through the JSON text protocol.</div>
             <div class="field">
@@ -276,7 +100,7 @@
             <div class="hint">Handles "open Safari", "scroll down", "press command tab" and similar instantly, without calling the AI. On by default.</div>
         </div>
 
-        <div class="section" id="local-pack-section">
+        <div class="section" data-section data-title="Local pack" id="local-pack-section">
             <h2>Local pack</h2>
             <p class="hint" id="pack-device">Checking this Mac…</p>
             <div class="pack-table-wrap">
@@ -296,7 +120,7 @@
             <div class="button-row" id="pack-tier-buttons"></div>
         </div>
 
-        <div class="section" id="reflex-section">
+        <div class="section" data-section data-title="Reflex" id="reflex-section">
             <h2>Reflex</h2>
             <div class="checkbox-field">
                 <input type="checkbox" id="reflex_enabled">
@@ -361,7 +185,7 @@
             <div class="hint" id="reflex-gate-results"></div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Agent">
             <h2>Agent</h2>
             <div class="field">
                 <label for="max_steps">Max Steps per Task</label>
@@ -370,7 +194,7 @@
             </div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Personality">
             <h2>Personality</h2>
             <div class="field">
                 <label for="system_prompt">System Prompt</label>
@@ -379,7 +203,7 @@
             </div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Voice &amp; Audio">
             <h2>Voice &amp; Audio</h2>
             <div class="checkbox-field">
                 <input type="checkbox" id="voice_enabled">
@@ -465,7 +289,7 @@
                 <label for="vad_model_path">Voice-Activity Model Path</label>
                 <input type="text" id="vad_model_path" placeholder="~/models/whisper/ggml-silero-v6.2.0.bin">
             </div>
-        <div class="section">
+        <div class="section" data-section data-title="Voice &amp; Wake word">
             <h2>Voice &amp; Wake word</h2>
             <div class="field">
                 <label for="wake_phrase">Wake phrase</label>
@@ -514,7 +338,7 @@
             </div>
         </div>
 
-        <div class="section" id="tools-mcp-section">
+        <div class="section" data-section data-title="Tools &amp; MCP" id="tools-mcp-section">
             <h2>Tools &amp; MCP</h2>
             <div class="hint" style="margin-bottom:12px;">Built-in web tools and Model Context Protocol servers. MCP servers start on the first agent turn; every tool appears as <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>.</div>
 
@@ -582,13 +406,13 @@
             <div class="hint">Secrets (env vars, HTTP headers) live in the Keychain, never in config.json. Use env_names / header_names in the config file and set the values with <code>mcp_set_secret</code> if needed.</div>
         </div>
 
-        <div class="section" id="plugins-section">
+        <div class="section" data-section data-title="Plugins" id="plugins-section">
             <h2>Plugins</h2>
             <div class="hint" style="margin-bottom:12px;">One-click MCP servers from the curated catalog. Secrets are stored in the Keychain, never in config.json. Xenon never installs runtimes — if Node or uv is missing, the card links to the install page.</div>
             <div id="plugin-catalog"></div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Performance">
             <h2>Performance</h2>
             <div class="checkbox-field">
                 <input type="checkbox" id="light_sprites">
@@ -607,7 +431,7 @@
             <div class="hint">Idle draws at 15 FPS instead of 60; all other states stay at full rate.</div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Permissions">
             <h2>Permissions</h2>
             <div class="perm-section">
                 <div>
@@ -653,7 +477,7 @@
             </div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Updates">
             <h2>Updates</h2>
             <div class="checkbox-field">
                 <input type="checkbox" id="auto_check_updates">
@@ -670,7 +494,7 @@
             </div>
         </div>
 
-        <div class="section">
+        <div class="section" data-section data-title="Support Xenon ♥">
             <h2>Support Xenon ♥</h2>
             <p style="font-size:13px;color:#9a8a9a;margin-bottom:12px;">If Xenon is useful to you, consider supporting development.</p>
             <div style="display:flex;gap:12px;flex-wrap:wrap;">
@@ -683,10 +507,7 @@
             </div>
         </div>
 
-        <div class="button-group">
-            <div class="hint" id="settings-status" style="margin-bottom:8px; min-height:18px;"></div>
-            <button class="secondary" id="cancel">Cancel</button>
-            <button class="primary" id="save">Save Settings</button>
+            </main>
         </div>
     </div>
 
@@ -2250,5 +2071,6 @@
             if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }).catch(() => { /* section param unsupported: ignore */ });
     </script>
+    <script src="settings-shell.js"></script>
 </body>
 </html>

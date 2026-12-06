@@ -1,0 +1,49 @@
+/* Xenon pet — glass styling for the in-pet DOM (typed-message capsule).
+   The speech bubble and context menu are canvas-drawn in bubble.js /
+   renderer.js and use the same Liquid Glass palette. */
+
+#typed-message {
+    display: none;
+    position: fixed;
+    left: 50%;
+    bottom: 168px;
+    transform: translateX(-50%);
+    z-index: 10;
+}
+
+#typed-message.visible {
+    display: block;
+}
+
+#typed-input {
+    width: 260px;
+    padding: 9px 14px;
+    border: 1px solid var(--glass-border, rgba(255, 255, 255, 0.65));
+    border-radius: var(--radius-capsule, 999px);
+    background: var(--glass-bg, rgba(255, 255, 255, 0.72));
+    color: var(--ink, #3a2b34);
+    font: 14px var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    outline: none;
+    box-shadow: var(--glass-shadow, 0 6px 20px rgba(0, 0, 0, 0.2)),
+        var(--glass-inset-highlight, inset 0 1px 0 rgba(255, 255, 255, 0.5));
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    backdrop-filter: blur(18px) saturate(180%);
+}
+
+#typed-input::placeholder {
+    color: var(--ink-tertiary, rgba(58, 43, 52, 0.55));
+}
+
+#typed-input:focus {
+    border-color: var(--control-focus, #ff7aa1);
+    box-shadow: var(--glass-shadow, 0 6px 20px rgba(0, 0, 0, 0.2)),
+        0 0 0 3px var(--brand-soft, rgba(255, 122, 161, 0.16));
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    #typed-input {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+        background: var(--surface-solid, #ffffff);
+    }
+}

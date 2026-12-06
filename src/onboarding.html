@@ -4,206 +4,39 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Xenon — Permission Setup</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-            background: linear-gradient(160deg, #fffdf7 0%, #fff1e0 100%);
-            color: #3a2b34;
-            padding: 28px;
-            min-height: 100vh;
-        }
-        h1 { font-size: 22px; margin-bottom: 8px; color: #ff7aa1; }
-        .subtitle { font-size: 14px; color: #6a5a6a; margin-bottom: 24px; line-height: 1.5; }
-        .permission-card {
-            display: flex;
-            align-items: flex-start;
-            gap: 14px;
-            padding: 16px 18px;
-            margin-bottom: 16px;
-            background: rgba(255,255,255,0.75);
-            border-radius: 12px;
-            border: 1px solid rgba(255,170,190,0.35);
-        }
-        .icon { font-size: 28px; flex-shrink: 0; }
-        .permission-body { flex: 1; }
-        .permission-title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
-        .permission-desc { font-size: 13px; color: #6a5a6a; line-height: 1.5; }
-        .status-badge {
-            display: inline-block;
-            margin-top: 8px;
-            padding: 3px 12px;
-            border-radius: 999px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        .status-ok { background: rgba(120, 200, 120, 0.25); color: #2a7a2a; }
-        .status-missing { background: rgba(255, 120, 120, 0.25); color: #a02020; }
-        .perm-hint {
-            margin-top: 8px;
-            font-size: 12px;
-            color: #a06a20;
-            line-height: 1.5;
-        }
-        .open-settings-btn {
-            margin-top: 10px;
-            padding: 8px 18px;
-            border: none;
-            border-radius: 999px;
-            background: #ff7aa1;
-            color: #fff;
-            font-size: 13px;
-            cursor: pointer;
-            font-family: inherit;
-        }
-        .open-settings-btn:hover { background: #ff5a85; }
-        .actions {
-            display: flex;
-            justify-content: flex-end;
-            gap: 10px;
-            margin-top: 8px;
-        }
-        .btn {
-            padding: 10px 22px;
-            border: none;
-            border-radius: 999px;
-            font-size: 14px;
-            cursor: pointer;
-            font-family: inherit;
-            transition: all 0.2s;
-        }
-        .btn-primary { background: #ff7aa1; color: #fff; }
-        .btn-primary:hover { background: #ff5a85; }
-        .btn-secondary { background: rgba(255,255,255,0.8); color: #3a2b34; border: 1px solid #e7d1da; }
-        .btn-secondary:hover { background: rgba(255,255,255,1); }
-
-        /* ---- Local pack card (spec §5) ---- */
-        .pack-card { display: block; }
-        .pack-device {
-            margin-top: 10px;
-            padding: 8px 12px;
-            background: rgba(255, 245, 250, 0.9);
-            border: 1px solid rgba(255, 170, 190, 0.4);
-            border-radius: 8px;
-            font-size: 12.5px;
-            color: #6a5a6a;
-            line-height: 1.5;
-            word-break: break-word;
-        }
-        .pack-tiers { display: flex; gap: 8px; margin: 12px 0 8px; flex-wrap: wrap; }
-        .pack-tier {
-            flex: 1;
-            min-width: 96px;
-            padding: 8px 10px;
-            border: 1px solid #e7d1da;
-            border-radius: 10px;
-            background: #fff;
-            cursor: pointer;
-            font-size: 13px;
-            color: #3a2b34;
-        }
-        .pack-tier input { vertical-align: middle; margin-right: 6px; }
-        .pack-tier:has(input:checked) { border-color: #ff8aa6; background: rgba(255, 240, 245, 0.95); }
-        .pack-tier-size { font-size: 12px; color: #9a8a9a; margin-left: 4px; }
-        .pack-tier-note { display: block; font-size: 11px; color: #9a8a9a; margin-top: 3px; }
-        .pack-tier-rec { display: inline-block; font-size: 10px; font-weight: 700; color: #c2416b; margin-left: 6px; text-transform: uppercase; letter-spacing: 0.04em; }
-        .pack-custom { margin: 6px 0 10px; }
-        .pack-comp {
-            display: grid;
-            grid-template-columns: 1fr auto;
-            gap: 2px 8px;
-            padding: 6px 8px;
-            border-bottom: 1px solid rgba(231, 209, 218, 0.6);
-            font-size: 12.5px;
-        }
-        .pack-comp:last-child { border-bottom: none; }
-        .pack-comp .pack-comp-name { color: #3a2b34; }
-        .pack-comp .pack-comp-size { color: #9a8a9a; text-align: right; white-space: nowrap; }
-        .pack-comp input[type="checkbox"] { margin-right: 6px; vertical-align: middle; }
-        .pack-total { font-size: 13px; font-weight: 600; margin: 8px 0 6px; }
-        .pack-licences { display: grid; gap: 6px; margin-bottom: 8px; }
-        .pack-licence { font-size: 12px; color: #6a5a6a; line-height: 1.5; }
-        .pack-licence input { margin-right: 6px; vertical-align: middle; }
-        .pack-licence a { color: #ff7aa1; }
-        .pack-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 8px; }
-        .pack-eta { font-size: 12px; color: #9a8a9a; }
-        .pack-rows { display: grid; gap: 4px; }
-        .pack-row {
-            display: grid;
-            grid-template-columns: 16px 1fr auto;
-            gap: 6px;
-            align-items: center;
-            font-size: 12.5px;
-            padding: 4px 6px;
-            border-radius: 6px;
-            background: rgba(255, 255, 255, 0.6);
-        }
-        .pack-row .pack-row-mark { text-align: center; }
-        .pack-row .pack-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .pack-row .pack-row-bar { color: #ff8aa6; letter-spacing: -1px; font-size: 11px; }
-        .pack-row.is-done { color: #2a7a2a; background: rgba(120, 200, 120, 0.15); }
-        .pack-row.is-error { color: #a02020; background: rgba(255, 120, 120, 0.15); }
-    </style>
+    <link rel="stylesheet" href="glass.css">
+    <link rel="stylesheet" href="onboarding.css">
 </head>
 <body>
-    <div>
-        <h1>Setup Xenon</h1>
-        <p class="subtitle">Xenon needs a couple of macOS permissions to see your screen and control the mouse and keyboard. Click <strong>Open Settings</strong> for each item, grant access, then click <strong>Check Again</strong>.</p>
+    <div class="app-shell" data-glass-app>
+        <header class="toolbar glass" id="onboarding-toolbar" data-tauri-drag-region role="toolbar" aria-label="Setup">
+            <div class="toolbar-title" data-tauri-drag-region>
+                <span class="toolbar-app" data-tauri-drag-region>Xenon</span>
+                <span class="toolbar-sep" data-tauri-drag-region aria-hidden="true"></span>
+                <h1 data-tauri-drag-region>Setup</h1>
+            </div>
+            <div class="toolbar-spacer" data-tauri-drag-region></div>
+        </header>
 
-        <div class="permission-card">
-            <div class="icon">♿</div>
-            <div class="permission-body">
-                <div class="permission-title">Accessibility</div>
-                <div class="permission-desc">Required to click, type, and press keyboard shortcuts. Go to System Settings → Privacy &amp; Security → Accessibility and toggle on Xenon.</div>
-                <span id="status-accessibility" class="status-badge status-missing">Checking…</span><br>
-                <button class="open-settings-btn" id="request-accessibility" onclick="requestPermission('accessibility')">Request</button>
-                <button class="open-settings-btn" onclick="openSettings('accessibility')">Open Settings</button>
-                <div class="perm-hint" id="hint-accessibility" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
+        <div class="onboarding-body">
+
+        <div class="hero">
+            <img class="hero-pet" src="sprites/mochi-idle.png" alt="Xenon" width="96" height="96">
+            <div class="hero-copy">
+                <h1>Setup Xenon</h1>
+                <p class="subtitle">Start with the local pack, then add macOS permissions so Xenon can see your screen and control the mouse and keyboard.</p>
             </div>
         </div>
 
-        <div class="permission-card">
-            <div class="icon">🖥️</div>
-            <div class="permission-body">
-                <div class="permission-title">Screen Recording</div>
-                <div class="permission-desc">Required to take screenshots so Xenon can see what is on screen. Go to System Settings → Privacy &amp; Security → Screen Recording and toggle on Xenon.</div>
-                <span id="status-screen" class="status-badge status-missing">Checking…</span><br>
-                <button class="open-settings-btn" id="request-screen" onclick="requestPermission('screen')">Request</button>
-                <button class="open-settings-btn" onclick="openSettings('screen')">Open Settings</button>
-                <div class="perm-hint" id="hint-screen" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
-            </div>
-        </div>
-
-        <div class="permission-card">
-            <div class="icon">⌨️</div>
-            <div class="permission-body">
-                <div class="permission-title">Input Monitoring <span style="font-size:12px;color:#9a8a9a;">(optional)</span></div>
-                <div class="permission-desc">Not required. Cursor position is read without it (NSEvent::mouseLocation). Only needed if you want Xenon to observe global key events; leave off otherwise.</div>
-                <span id="status-input" class="status-badge status-missing">Not needed</span><br>
-                <button class="open-settings-btn" onclick="openSettings('input')">Open Settings</button>
-            </div>
-        </div>
-
-        <div class="permission-card">
-            <div class="icon">🎙️</div>
-            <div class="permission-body">
-                <div class="permission-title">Microphone</div>
-                <div class="permission-desc">Required for voice input. Go to System Settings → Privacy &amp; Security → Microphone and toggle on Xenon.</div>
-                <span id="status-microphone" class="status-badge status-missing">Required for voice</span><br>
-                <button class="open-settings-btn" id="request-microphone" onclick="requestPermission('microphone')">Request</button>
-                <button class="open-settings-btn" onclick="openSettings('microphone')">Open Settings</button>
-                <div class="perm-hint" id="hint-microphone" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
-            </div>
-        </div>
-
-        <div class="permission-card pack-card" id="pack-card">
-            <div class="icon">🎁</div>
+        <div class="pack-wrap">
+        <div class="permission-card pack-card hero-card glass-tint" id="pack-card">
+            <div class="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M4 8h16v12H4zM4 8l2-4h12l2 4M12 8v12M8 12h2M14 12h2"/></svg></div>
             <div class="permission-body">
                 <div class="permission-title">Make Xenon fully local</div>
-                <div class="permission-desc">Download a local pack: inference engine, fast local brain, speech-to-text, voice activity, wake word and neural voice. Everything runs on this Mac, offline. Skip any time; you can finish later in Settings → Local pack.</div>
+                <div class="permission-desc">Inference, voice, and wake word — all offline on this Mac. Skip any time; finish later in Settings → Local pack.</div>
                 <div class="pack-device" id="pack-device-line"></div>
 
-                <div class="pack-tiers" role="radiogroup" aria-label="Pack tier">
+                <div class="pack-tiers segmented" role="radiogroup" aria-label="Pack tier">
                     <label class="pack-tier" id="pack-tier-lite">
                         <input type="radio" name="pack-tier" value="lite"> <span>Lite</span>
                         <span class="pack-tier-size" id="pack-tier-lite-size"></span>
@@ -239,24 +72,123 @@
                 <div class="permission-desc" id="pack-status"></div>
             </div>
         </div>
+        </div><!-- /.pack-wrap -->
 
-        <div class="permission-card" id="connect-big-model-card">
-            <div class="icon">🧠</div>
-            <div class="permission-body">
-                <div class="permission-title">Connect a big model <span style="font-size:12px;color:#9a8a9a;">(optional)</span></div>
-                <div class="permission-desc">Big or complex tasks go to a provider you connect — a local model or an online API. The fast local brain handles the rest.</div>
-                <div class="permission-desc" id="detect-local-result" style="margin-top:6px;"></div>
-                <button class="open-settings-btn" onclick="connectBigModel()">Connect…</button>
-                <button class="open-settings-btn" onclick="detectLocalProviders()">Detect local models</button>
+        <div class="setup-grid">
+            <div class="permission-card card" id="connect-big-model-card">
+                <div class="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M4 5h16v11H4zM4 9h16M8 20h8M12 16v4"/></svg></div>
+                <div class="permission-body">
+                    <div class="permission-row">
+                        <div class="permission-copy">
+                            <div class="permission-title">Connect a big model</div>
+                            <div class="permission-desc">Use a local model or online API for complex tasks.</div>
+                        </div>
+                        <div class="permission-side">
+                            <span class="status-badge status-neutral">Optional</span>
+                            <div class="permission-actions">
+                                <button class="open-settings-btn" onclick="connectBigModel()">Connect…</button>
+                                <button class="open-settings-btn" onclick="detectLocalProviders()">Detect local models</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="permission-desc" id="detect-local-result" style="margin-top:6px;"></div>
+                </div>
             </div>
-        </div>
 
-        <div class="permission-card">
-            <div class="icon">🧩</div>
-            <div class="permission-body">
-                <div class="permission-title">Add plugins <span style="font-size:12px;color:#9a8a9a;">(optional)</span></div>
-                <div class="permission-desc">One-click MCP servers from a curated catalog. <strong>Mail is built in</strong> (read your inbox, search, read, send with confirmation).</div>
-                <button class="open-settings-btn" onclick="openPlugins()">Open Plugins…</button>
+            <div class="permission-card card">
+                <div class="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0V7ZM12 16v5"/></svg></div>
+                <div class="permission-body">
+                    <div class="permission-row">
+                        <div class="permission-copy">
+                            <div class="permission-title">Add plugins</div>
+                            <div class="permission-desc">Curated MCP servers; <strong>Mail is built in</strong>.</div>
+                        </div>
+                        <div class="permission-side">
+                            <span class="status-badge status-neutral">Optional</span>
+                            <div class="permission-actions">
+                                <button class="open-settings-btn" onclick="openPlugins()">Open Plugins…</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="permission-card card">
+                <div class="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2-7 5v1h14v-1c0-3-3-5-7-5Z"/></svg></div>
+                <div class="permission-body">
+                    <div class="permission-row">
+                        <div class="permission-copy">
+                            <div class="permission-title">Accessibility</div>
+                            <div class="permission-desc">Click, type, and press keyboard shortcuts.</div>
+                        </div>
+                        <div class="permission-side">
+                            <span id="status-accessibility" class="status-badge status-missing">Checking…</span>
+                            <div class="permission-actions">
+                                <button class="open-settings-btn" id="request-accessibility" onclick="requestPermission('accessibility')">Request</button>
+                                <button class="open-settings-btn" onclick="openSettings('accessibility')">Open Settings</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="perm-hint" id="hint-accessibility" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
+                </div>
+            </div>
+
+            <div class="permission-card card">
+                <div class="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M4 5h16v11H4zM4 9h16M8 20h8M12 16v4"/></svg></div>
+                <div class="permission-body">
+                    <div class="permission-row">
+                        <div class="permission-copy">
+                            <div class="permission-title">Screen Recording</div>
+                            <div class="permission-desc">Let Xenon see what is on screen.</div>
+                        </div>
+                        <div class="permission-side">
+                            <span id="status-screen" class="status-badge status-missing">Checking…</span>
+                            <div class="permission-actions">
+                                <button class="open-settings-btn" id="request-screen" onclick="requestPermission('screen')">Request</button>
+                                <button class="open-settings-btn" onclick="openSettings('screen')">Open Settings</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="perm-hint" id="hint-screen" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
+                </div>
+            </div>
+
+            <div class="permission-card card">
+                <div class="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg></div>
+                <div class="permission-body">
+                    <div class="permission-row">
+                        <div class="permission-copy">
+                            <div class="permission-title">Input Monitoring</div>
+                            <div class="permission-desc">Optional; only needed to observe global key events.</div>
+                        </div>
+                        <div class="permission-side">
+                            <span id="status-input" class="status-badge status-ok">Not needed</span>
+                            <div class="permission-actions">
+                                <button class="open-settings-btn" onclick="openSettings('input')">Open Settings</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="permission-card card">
+                <div class="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 4a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V7a3 3 0 0 1 3-3ZM6 11v1a6 6 0 0 0 12 0v-1M12 18v3M9 21h6"/></svg></div>
+                <div class="permission-body">
+                    <div class="permission-row">
+                        <div class="permission-copy">
+                            <div class="permission-title">Microphone</div>
+                            <div class="permission-desc">Voice input and wake word.</div>
+                        </div>
+                        <div class="permission-side">
+                            <span id="status-microphone" class="status-badge status-missing">Required for voice</span>
+                            <div class="permission-actions">
+                                <button class="open-settings-btn" id="request-microphone" onclick="requestPermission('microphone')">Request</button>
+                                <button class="open-settings-btn" onclick="openSettings('microphone')">Open Settings</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="perm-hint" id="hint-microphone" hidden>macOS may hold an old entry from a previous version: select Xenon in the list, click −, then add it again.</div>
+                </div>
             </div>
         </div>
 
@@ -264,10 +196,11 @@
             <button class="btn btn-secondary" onclick="checkAgain()">Check Again</button>
             <button class="btn btn-primary" id="done-btn" onclick="closeOnboarding()">Done</button>
         </div>
-        <div style="text-align:center;margin-top:12px;font-size:12px;">
-            <a href="#" onclick="event.preventDefault(); invoke('open_support_link', {kind:'sponsors'}).catch(()=>{}); return false;" style="color:#ff7aa1;">♥ Support Xenon</a>
+        <div class="support-line" style="text-align:center;margin-top:12px;font-size:12px;">
+            <a href="#" onclick="event.preventDefault(); invoke('open_support_link', {kind:'sponsors'}).catch(()=>{}); return false;">♥ Support Xenon</a>
         </div>
-    </div>
+        </div><!-- /.onboarding-body -->
+    </div><!-- /.app-shell -->
 
     <script>
         const { invoke } = window.__TAURI__.core;
