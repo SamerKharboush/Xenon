@@ -119,7 +119,7 @@ mkdir -p "$SCRATCH"
 # Homebrew; reuse the Python framework's copies. Harness-only; the pack itself
 # is missing them (reported in docs/stress-report.md).
 ENGINE_TAG="$(basename "$XENON_ENGINE_PACK" .tar.gz | sed 's/^xenon-engine-//; s/-x86_64$//')"
-ENGINE_DIR="$SCRATCH/Library/Application Support/engines/$ENGINE_TAG"
+ENGINE_DIR="$SCRATCH/Library/Application Support/com.xenon.app/engines/$ENGINE_TAG"
 mkdir -p "$ENGINE_DIR"
 tar -xzf "$XENON_ENGINE_PACK" -C "$ENGINE_DIR"
 PYSSL="/Library/Frameworks/Python.framework/Versions/3.14/lib"

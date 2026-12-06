@@ -109,8 +109,8 @@ fn sysctl_leaf7_avx2() -> bool {
     u64::from_str_radix(hex, 16).map(|v| v & (1 << 5) != 0).unwrap_or(false)
 }
 
-/// Physical core count (`hw.physicalcpu`), for `-t` on x86_64.
-fn physical_cores() -> Option<u32> {
+/// Physical core count (`hw.physicalcpu`), for `-t` on x86_64 and whisper.
+pub(crate) fn physical_cores() -> Option<u32> {
     use std::ffi::CString;
     let name = CString::new("hw.physicalcpu").ok()?;
     let mut n: u32 = 0;

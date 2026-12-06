@@ -1,5 +1,16 @@
 # Third-Party Notices
 
+## Kyutai Pocket-TTS Model (optional)
+
+Xenon can download the **sherpa-onnx-pocket-tts-int8-2026-01-26** model from
+the sherpa-onnx releases (optional voice, not installed by default). The model
+files are not bundled in this repository.
+
+- **Source:** https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2
+- **Model weights:** Kyutai (https://huggingface.co/kyutai/pocket-tts), CC-BY-4.0
+- **ONNX export:** KevinAHM (https://github.com/KevinAHM/pocket-tts-onnx-export)
+- **License text:** https://creativecommons.org/licenses/by/4.0/
+
 ## Kokoro TTS Model
 
 Xenon downloads the **kokoro-multi-lang-v1_0** model from the sherpa-onnx

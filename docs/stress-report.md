@@ -418,3 +418,71 @@ on Ivy Bridge at 12 threads; 2990 ms p50 is the honest floor here.
 - Decide whether to relax the eos→first-audio budget for x86-avx hosts or
   accept it as a hardware floor (2990 ms p50 here); the code path is correct.
 - Fix the engine pack to bundle/link OpenSSL 3 (or document the dependency).
+
+## Round 2 — latency pass (audio_ctx attempt, TTS first-chunk, overlap, pre-warm)
+
+Machine: Mac Pro (Xeon E5-2697 v2, 12 physical / 24 logical, AVX, no AVX2).
+Engine b12977, LFM3-1.7B-Q4_K_M, whisper base.en, Kokoro multi-lang v1.0.
+Full 10-min soak (`scripts/stress/local-stress.sh`, `XENON_SKIP_DOWNLOAD=1`,
+harness default `XENON_TTS_THREADS=2`).
+
+| Metric | Before | After |
+|---|---|---|
+| Whisper STT p50 | 956.6 ms | 958.5 ms |
+| Kokoro first chunk p50 | 2006.1 ms | 1999.7 ms |
+| eos -> first audio p50 | 2989.9 ms | 3002.1 ms |
+| WER | 0.040 | 0.040 |
+| wake | 100% | 100% |
+| T1 tool acc | 91.7% | 91.7% |
+| RSS growth | +3.41% | +3.64% |
+| panics / errors / timeouts | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Budgets unchanged: eos p50 3002 ms (<=1200) FAIL (hardware floor) · T1 91.7%
+(>=90) PASS · RSS +3.64% (<5) PASS · panics 0 PASS. 3 of 4 PASS.
+
+### audio_ctx scaling — attempted, reverted (WER regression)
+
+Tried `FullParams::set_audio_ctx` proportional to clip length
+(`ceil(samples/16000*50)+margin`, clamp [64,1500]) to shrink the 30 s encoder.
+On this whisper.cpp build any `audio_ctx` below the 1500 default truncates the
+encoder context and the base.en decoder loops / emits empty transcripts:
+
+| audio_ctx | STT p50 | WER | wake |
+|---|---|---|---|
+| 1500 (default) | 962 ms | 0.048 | 100% |
+| 450 (8 s margin) | 391 ms | 0.116 | 0% |
+| 150 (2 s margin) | 1829 ms | 0.795 | 0% |
+
+WER is the gate, so the change was reverted; default 1500 kept. The STT thread
+change (physical cores via `engine::physical_cores()`, was logical
+`available_parallelism`) is kept — no WER change, no regression.
+
+### Other changes this round
+
+- TTS first-chunk: split only the first sentence at its first clause boundary
+  when >6 words (`split_first_clause`), so the first audio chunk is shorter;
+  the rest stay whole. Kokoro `num_threads` = physical cores.
+- Pre-warm Kokoro at startup unconditionally (was gated on `!lazy_audio`).
+- Overlap: fixed T0 acks (all intents except `frontmost_app`) are spoken before
+  the tool runs; barge-in/stop clears the queue as before.
+- Kyutai Pocket-TTS added as an optional, non-default voice (pack-manifest
+  `tts-pocket-en`, `TtsKind::Pocket`, reference wav from `test_wavs/`). Bench on
+  this Xeon: Pocket first p50 2466 ms vs Kokoro 1384 ms — Pocket is NOT clearly
+  faster here, so it stays optional and off by default.
+
+### Harness fixes found this round
+
+- `local-stress.sh` pre-extracted the engine pack into
+  `.../Application Support/engines/`, but `engine.rs` uses
+  `.../Application Support/com.xenon.app/engines/`. The sidecar therefore
+  started without the staged OpenSSL 3 dylibs, never became ready, and
+  `wait_ready` hung forever (its deadline was not enforced across
+  `rx.changed().await`). Fixed the path and made `wait_ready` honor the
+  deadline via `tokio::time::timeout`.
+- Harness `transcribe` now pre-warms Kokoro and uses physical-core threads.
+
+### Live checks
+
+- `cargo test -- --ignored tts_kokoro_synthesizes_hello`: PASS — synthesized
+  35352 samples @ 24000 Hz (real Kokoro).
+- Full soak exercised real whisper + Kokoro + engine sidecar for 834 s.

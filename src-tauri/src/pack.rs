@@ -34,7 +34,11 @@ pub const ENGINE_ID: &str = "engine";
 /// Required files inside a `kind=tts` archive dir; without ALL of these the
 /// component is NOT installed. (Marker-free: a partially extracted dir lacks
 /// one and is re-installed; extraction goes to a temp dir + atomic rename.)
+/// Pocket packages ship `lm_main*.onnx` + `vocab.json` instead.
 pub const TTS_REQUIRED_FILES: &[&str] = &["model.onnx", "tokens.txt", "voices.bin", "lexicon-us-en.txt"];
+
+/// Required files for a Pocket TTS package dir.
+pub const POCKET_REQUIRED_FILES: &[&str] = &["vocab.json"];
 
 const PACK_MANIFEST_JSON: &str = include_str!("../assets/pack-manifest.json");
 
@@ -566,7 +570,12 @@ pub fn is_installed(comp: &Component, roots: &PackRoots) -> bool {
 pub fn is_installed_cached(comp: &Component, roots: &PackRoots, cache_file: &Path) -> bool {
     if comp.kind == Kind::Tts {
         let base = target_path(comp, roots);
-        return TTS_REQUIRED_FILES.iter().all(|f| base.join(f).is_file());
+        let required: &[&str] = if comp.id.contains("pocket") {
+            POCKET_REQUIRED_FILES
+        } else {
+            TTS_REQUIRED_FILES
+        };
+        return required.iter().all(|f| base.join(f).is_file());
     }
     let p = target_path(comp, roots);
     // cheap path: missing or wrong size → not installed, no hashing
