@@ -94,17 +94,14 @@ mod ui {
 }
 
 mod runtime {
-    /// Only named in `voice.rs` command bodies we never call.
+    /// Only named in `voice.rs`/`pack.rs` command bodies we never call.
     pub struct Runtime;
-    /// Stub TTS handle: `pack.rs::speak` calls `tts_handle().speak(..)`.
-    pub struct TtsStub;
-    impl TtsStub {
-        pub fn speak(&self, _text: &str) -> anyhow::Result<()> { Ok(()) }
-    }
     impl Runtime {
         pub fn preview_system(&self, _voice: &str, _text: &str) -> anyhow::Result<()> { Ok(()) }
         pub fn preview_neural(&self, _text: &str, _speaker: Option<u32>, _speed: Option<f32>) -> anyhow::Result<()> { Ok(()) }
-        pub fn tts_handle(&self) -> TtsStub { TtsStub }
+        pub fn tts_handle(&self) -> std::sync::Arc<crate::tts::Tts> {
+            unimplemented!("harness never installs packs")
+        }
     }
 }
 
@@ -714,6 +711,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let kokoro = sherpa_onnx::OfflineTts::create(&tts_cfg)
         .ok_or_else(|| anyhow::anyhow!("Kokoro model missing at {}", tts_dir.display()))?;
+    // Pre-warm (one silent synth, discarded): the first measured synth is not
+    // cold — matches the app's startup Preload.
+    let _ = synth_kokoro(&kokoro, "ok.", 0);
 
     // --- warm-up the reflex prefix with the real tool schemas ---
     let calls = Arc::new(AtomicUsize::new(0));
@@ -813,8 +813,20 @@ async fn wait_ready(mgr: &engine::EngineManager, base: u64, timeout: Duration) -
         if Instant::now() > deadline {
             anyhow::bail!("engine ready counter did not advance past {base}: {:?}", mgr.status());
         }
-        if rx.changed().await.is_err() {
-            anyhow::bail!("engine ready channel closed");
+        // Enforce the deadline even while waiting for the next ready tick: a
+        // sidecar that never becomes ready would otherwise block forever.
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            rx.changed(),
+        )
+        .await
+        {
+            Err(_) => anyhow::bail!(
+                "engine ready counter did not advance past {base}: {:?}",
+                mgr.status()
+            ),
+            Ok(Err(_)) => anyhow::bail!("engine ready channel closed"),
+            Ok(Ok(())) => {}
         }
     }
 }

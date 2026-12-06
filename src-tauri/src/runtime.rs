@@ -177,12 +177,22 @@ pub async fn run_turn_full(
             let _ = emit
                 .send(AgentAction::SetPetState(PetState::Thinking))
                 .await;
+            // Overlap: the ack text is already fixed for every intent except
+            // frontmost_app (whose answer comes from the tool result), so
+            // start TTS before the tool runs. Barge-in/stop clears the queue
+            // exactly as for any other Speak.
+            let fixed_ack = (hit.tool != "frontmost_app").then(|| hit.ack.clone());
+            if let Some(ack) = &fixed_ack {
+                let _ = emit.send(AgentAction::Speak(ack.clone())).await;
+            }
             match agent.run_quick(&call, emit).await {
                 Ok(result) => {
                     let ack = quick_ack(&hit, &result);
                     log.tier(crate::reflex_log::Tier::T0);
                     log.tool(&hit.tool);
-                    let _ = emit.send(AgentAction::Speak(ack)).await;
+                    if fixed_ack.is_none() {
+                        let _ = emit.send(AgentAction::Speak(ack)).await;
+                    }
                     let _ = emit.send(AgentAction::TurnFinished).await;
                     return Ok(ReflexOutcome::Quick);
                 }

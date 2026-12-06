@@ -23,7 +23,8 @@ use cpal::{SampleFormat, Stream};
 use serde::Serialize;
 use sherpa_onnx::{
     GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsKokoroModelConfig,
-    OfflineTtsModelConfig, OfflineTtsVitsModelConfig, OfflineTtsZipvoiceModelConfig,
+    OfflineTtsModelConfig, OfflineTtsPocketModelConfig, OfflineTtsVitsModelConfig,
+    OfflineTtsZipvoiceModelConfig,
 };
 use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
@@ -94,6 +95,36 @@ fn strip_urls(text: &str) -> String {
         out.push(' ');
     }
     out.trim().to_string()
+}
+
+/// First-chunk latency: a long first sentence delays the first audio, so split
+/// it at the first clause boundary (comma/semicolon/colon/dash) when it runs
+/// past ~6 words. Only the first sentence is split; the rest stay whole.
+fn split_first_clause(sentence: &str) -> Vec<String> {
+    if sentence.split_whitespace().count() <= 6 {
+        return vec![sentence.to_string()];
+    }
+    let mut cut = None;
+    for (i, c) in sentence.char_indices() {
+        let boundary = matches!(c, ',' | ';' | ':' | '\u{2014}' | '\u{2013}')
+            || (c == '-' && sentence[..i].ends_with(' ') && sentence[i + 1..].starts_with(' '));
+        if boundary {
+            cut = Some(i);
+            break;
+        }
+    }
+    match cut {
+        Some(i) => {
+            let head = sentence[..=i].trim();
+            let tail = sentence[i + 1..].trim();
+            if head.is_empty() || tail.is_empty() {
+                vec![sentence.to_string()]
+            } else {
+                vec![head.to_string(), tail.to_string()]
+            }
+        }
+        None => vec![sentence.to_string()],
+    }
 }
 
 /// Split *text* into complete sentences, keeping the trailing fragment (a reply
@@ -265,10 +296,19 @@ impl Tts {
             return Ok(());
         }
         self.busy.store(true, Ordering::SeqCst);
-        for sentence in sentences {
-            self.sender()
-                .send(TtsCommand::Speak(sentence))
-                .context("tts worker stopped")?;
+        for (i, sentence) in sentences.into_iter().enumerate() {
+            // Only the first chunk is clause-split (first-audio latency); the
+            // rest stay whole so prosody is not chopped up.
+            let chunks = if i == 0 {
+                split_first_clause(&sentence)
+            } else {
+                vec![sentence]
+            };
+            for chunk in chunks {
+                self.sender()
+                    .send(TtsCommand::Speak(chunk))
+                    .context("tts worker stopped")?;
+            }
         }
         Ok(())
     }
@@ -392,6 +432,7 @@ pub(crate) enum TtsKind {
     Kokoro,
     Vits,
     Zipvoice,
+    Pocket,
 }
 
 /// Autodetect from file layout unless the user pinned a kind in Settings.
@@ -400,12 +441,14 @@ fn detect_kind(kind: &str, dir: &Path) -> TtsKind {
         "kokoro" => TtsKind::Kokoro,
         "vits" => TtsKind::Vits,
         "zipvoice" => TtsKind::Zipvoice,
+        "pocket" => TtsKind::Pocket,
         _ if dir.join("voices.bin").exists() => TtsKind::Kokoro,
         _ if first_with_prefix(dir, "encoder").is_some()
             && first_with_prefix(dir, "decoder").is_some() =>
         {
             TtsKind::Zipvoice
         }
+        _ if first_with_prefix(dir, "lm_main").is_some() => TtsKind::Pocket,
         _ => TtsKind::Vits,
     }
 }
@@ -808,10 +851,16 @@ pub(crate) fn offline_tts_config(dir: &Path, kind: TtsKind) -> OfflineTtsConfig 
         .exists()
         .then(|| dir.join("espeak-ng-data").to_string_lossy().to_string());
     let mut model_cfg = OfflineTtsModelConfig {
-        num_threads: std::thread::available_parallelism()
-            .map(|n| n.get() as i32)
-            .unwrap_or(2)
-            .min(4),
+        // Physical cores: Kokoro's ONNX session scales with real cores; SMT
+        // siblings only add contention (and the sidecar needs its own).
+        num_threads: crate::engine::physical_cores()
+            .map(|n| n as i32)
+            .or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get() as i32)
+                    .ok()
+            })
+            .unwrap_or(2),
         ..Default::default()
     };
     match kind {
@@ -840,6 +889,18 @@ pub(crate) fn offline_tts_config(dir: &Path, kind: TtsKind) -> OfflineTtsConfig 
                 vocoder: first_with_prefix(dir, "vocoder"),
                 lexicon: opt_file(dir, "lexicon.txt"),
                 ..Default::default()
+            };
+        }
+        TtsKind::Pocket => {
+            model_cfg.pocket = OfflineTtsPocketModelConfig {
+                lm_flow: first_with_prefix(dir, "lm_flow"),
+                lm_main: first_with_prefix(dir, "lm_main"),
+                encoder: first_with_prefix(dir, "encoder"),
+                decoder: first_with_prefix(dir, "decoder"),
+                text_conditioner: first_with_prefix(dir, "text_conditioner"),
+                vocab_json: opt_file(dir, "vocab.json"),
+                token_scores_json: opt_file(dir, "token_scores.json"),
+                voice_embedding_cache_capacity: 8,
             };
         }
     }
@@ -1068,12 +1129,12 @@ impl Worker {
             return SynthOut::Skip;
         }
         let model_dir = self.cfg.tts_model_dir.trim().to_string();
-        let dir = Path::new(&model_dir);
-        let kind = detect_kind(&self.cfg.tts_kind, dir);
-        if kind == TtsKind::Kokoro && kokoro_lexicon(dir).is_none() {
+        let path = Path::new(&model_dir);
+        let kind = detect_kind(&self.cfg.tts_kind, path);
+        if kind == TtsKind::Kokoro && kokoro_lexicon(path).is_none() {
             log::warn!(
                 "tts: Kokoro model at {} has no lexicon; run scripts/fetch-models.sh",
-                dir.display()
+                path.display()
             );
             if !self.notice_sent {
                 self.notice_sent = true;
@@ -1085,7 +1146,7 @@ impl Worker {
         }
         let (prepared, tokens) = if kind == TtsKind::Kokoro {
             if self.lexicon_dir_loaded != model_dir {
-                self.lexicon = Some(load_lexicon(dir));
+                self.lexicon = Some(load_lexicon(path));
                 self.lexicon_dir_loaded = model_dir.clone();
             }
             prepare_kokoro(text, self.lexicon.as_ref().expect("lexicon loaded"))
@@ -1120,6 +1181,24 @@ impl Worker {
                 gen.reference_text = Some(reference_text);
             }
         }
+        // Pocket needs a reference voice; prefer one shipped in the model
+        // package (test_wavs/), else a sibling `reference.wav`.
+        if kind == TtsKind::Pocket {
+            let model_dir = self.cfg.tts_model_dir.trim();
+            let candidates = [
+                std::path::Path::new(model_dir).join("test_wavs/bria.wav"),
+                std::path::Path::new(model_dir).join("test_wavs/loona.wav"),
+                std::path::Path::new(model_dir).join("reference.wav"),
+            ];
+            if let Some(wave) = candidates
+                .iter()
+                .filter_map(|p| sherpa_onnx::Wave::read(&p.to_string_lossy()))
+                .next()
+            {
+                gen.reference_audio = Some(wave.samples().to_vec());
+                gen.reference_sample_rate = wave.sample_rate();
+            }
+        }
         match model.generate_with_config(&prepared, &gen, None::<fn(&[f32], f32) -> bool>) {
             Some(audio) if !audio.samples().is_empty() => {
                 self.model_last_used = Some(Instant::now());
@@ -1128,7 +1207,7 @@ impl Worker {
             _ => {
                 log::warn!(
                     "tts: neural synthesis returned no audio (kind={kind:?}, dir={}, text={text:?})",
-                    dir.display()
+                    path.display()
                 );
                 if !self.notice_sent {
                     self.notice_sent = true;
@@ -1148,19 +1227,29 @@ impl Worker {
         }
         let path = Path::new(&dir);
         let kind = detect_kind(&self.cfg.tts_kind, path);
-        if kind == TtsKind::Zipvoice {
-            anyhow::ensure!(
-                first_with_prefix(path, "encoder").is_some()
-                    && first_with_prefix(path, "decoder").is_some(),
-                "ZipVoice encoder/decoder not found in {} (run scripts/fetch-models.sh)",
-                path.display()
-            );
-        } else {
-            anyhow::ensure!(
-                path.join("model.onnx").exists(),
-                "TTS model not found at {} (run scripts/fetch-models.sh)",
-                path.join("model.onnx").display()
-            );
+        match kind {
+            TtsKind::Zipvoice => {
+                anyhow::ensure!(
+                    first_with_prefix(path, "encoder").is_some()
+                        && first_with_prefix(path, "decoder").is_some(),
+                    "ZipVoice encoder/decoder not found in {} (run scripts/fetch-models.sh)",
+                    path.display()
+                );
+            }
+            TtsKind::Pocket => {
+                anyhow::ensure!(
+                    first_with_prefix(path, "lm_main").is_some() && path.join("vocab.json").exists(),
+                    "Pocket TTS files not found in {} (run scripts/fetch-models.sh)",
+                    path.display()
+                );
+            }
+            _ => {
+                anyhow::ensure!(
+                    path.join("model.onnx").exists(),
+                    "TTS model not found at {} (run scripts/fetch-models.sh)",
+                    path.join("model.onnx").display()
+                );
+            }
         }
         let cfg = offline_tts_config(path, kind);
         let model = OfflineTts::create(&cfg).context("sherpa-onnx could not load the TTS model")?;
@@ -1604,6 +1693,31 @@ mod tests {
         q.push("two".into());
         q.clear();
         assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn split_first_clause_only_for_long_first_sentence() {
+        // <= 6 words: untouched.
+        assert_eq!(split_first_clause("ok, open Safari"), vec!["ok, open Safari"]);
+        // Long first sentence: cut at the first comma, punctuation kept.
+        assert_eq!(
+            split_first_clause("Alright, opening Safari and switching to Mail now"),
+            vec!["Alright,", "opening Safari and switching to Mail now"]
+        );
+        // Semicolon / colon / dash boundaries.
+        assert_eq!(
+            split_first_clause("Done; the report is on your desktop now"),
+            vec!["Done;", "the report is on your desktop now"]
+        );
+        assert_eq!(
+            split_first_clause("Note: the meeting moved to noon today"),
+            vec!["Note:", "the meeting moved to noon today"]
+        );
+        // No boundary: whole sentence.
+        assert_eq!(
+            split_first_clause("opening Safari and then switching to Mail"),
+            vec!["opening Safari and then switching to Mail"]
+        );
     }
 
     #[test]

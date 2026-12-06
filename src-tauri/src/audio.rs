@@ -1488,10 +1488,14 @@ fn run_stt(
     initial_prompt: Option<&str>,
     max_threads: i32,
 ) -> Result<Option<Utterance>> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get() as i32)
-        .unwrap_or(4)
-        .min(max_threads.max(1));
+    // Physical cores, not logical: SMT siblings do not add whisper throughput.
+    let threads = crate::engine::physical_cores()
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4)
+        })
+        .min(max_threads.max(1) as u32) as i32;
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_n_threads(threads);
     params.set_language(language);

@@ -68,6 +68,19 @@
       "dir": "kokoro-multi-lang-v1_0"
     },
     {
+      "id": "tts-pocket-en",
+      "kind": "tts",
+      "name": "Neural voice (Kyutai Pocket TTS en, experimental)",
+      "file": "sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2",
+      "sha256": "f4da7c7bd465f7b91e89191487fe90504396a51d6f0bcf94d0787633e2657293",
+      "size": 98337865,
+      "licence": "CC-BY-4.0",
+      "licence_url": "https://huggingface.co/csukuangfj2/sherpa-onnx-pocket-tts-int8-2026-01-26/blob/main/LICENSE",
+      "archive": "tar.bz2",
+      "dir": "sherpa-onnx-pocket-tts-int8-2026-01-26"
+    },
+    {
       "id": "reflex-lfm3-1.7b",
       "kind": "reflex",
       "name": "LFM3-1.7B",
