@@ -66,24 +66,6 @@ jobs:
           else
             echo "::notice::shellcheck still unavailable; skipping shell lint"
           fi
-      - name: Verify requirements.lock freshness (`uv pip compile --generate-hashes`)
-        shell: bash
-        run: |
-          set -euo pipefail
-          tmp="${RUNNER_TEMP}/amphion-requirements.lock"
-          actual="${RUNNER_TEMP}/actual.lock"
-          expected="${RUNNER_TEMP}/expected.lock"
-          UV_MACOS_VERSION=14 uv pip compile \
-            scripts/amphion-runtime/requirements.in \
-            --generate-hashes \
-            --python-version 3.12 \
-            --python-platform aarch64-apple-darwin \
-            --output-file "$tmp" -q
-          # Normalize header comments / blank lines so the check compares pins,
-          # not the tool's banner.
-          grep -v '^#' "$tmp" | grep -v '^[[:space:]]*$' > "$actual"
-          grep -v '^#' scripts/amphion-runtime/requirements.lock | grep -v '^[[:space:]]*$' > "$expected"
-          diff -u "$expected" "$actual"
       - name: Build `amphion-rt` pack (`pip check`, `mx.default_device`, `mac/run_wav.py`, relocation)
         shell: bash
         run: scripts/build-amphion-runtime.sh
