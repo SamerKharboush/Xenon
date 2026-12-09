@@ -794,4 +794,117 @@ mod mock_tests {
         }
         assert!(saw_echo_result, "no echo tool result observed");
     }
+
+    /// Row 7 (stress): 50 parallel stdio calls all round-trip correctly.
+    #[tokio::test]
+    async fn fifty_parallel_calls_all_roundtrip() {
+        let mgr = build_manager(vec![mock_server()], 100);
+        let futs: Vec<_> = (0..50)
+            .map(|i| {
+                let mgr = mgr.clone();
+                async move {
+                    let text = format!("par-{i}");
+                    let r = mgr
+                        .call(
+                            "mock",
+                            "echo",
+                            serde_json::json!({ "text": text.clone() }),
+                        )
+                        .await
+                        .expect("parallel echo");
+                    assert!(
+                        result_text(&r).contains(&text),
+                        "mismatch for {text}: {r:?}"
+                    );
+                }
+            })
+            .collect();
+        futures::future::join_all(futs).await;
+    }
+
+    /// Row 7 (stress): MCP over HTTP — initialize, list, call against a
+    /// hand-rolled one-shot JSON-RPC HTTP server on 127.0.0.1.
+    #[tokio::test]
+    async fn http_transport_initialize_list_call() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let id = v.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let method = v["method"].as_str().unwrap_or("");
+                let resp = match method {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "httpmock", "version": "1" }
+                        }
+                    }),
+                    "tools/list" => serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": { "tools": [{
+                            "name": "echo",
+                            "description": "Echo text back",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "text": { "type": "string" } }
+                            }
+                        }] }
+                    }),
+                    "tools/call" => {
+                        let arg = v["params"]["arguments"]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "content": [{ "type": "text", "text": arg }] }
+                        })
+                    }
+                    _ => serde_json::json!({
+                        "jsonrpc": "2.0", "id": id, "result": {}
+                    }),
+                };
+                let payload = serde_json::to_string(&resp).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Mcp-Session-Id: test-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(payload.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let server = McpServer {
+            name: "httpmock".to_string(),
+            enabled: true,
+            transport: "http".to_string(),
+            url: format!("http://{addr}/"),
+            ..Default::default()
+        };
+        let mgr = build_manager(vec![server], 100);
+        let descs = mgr.discover().await;
+        assert!(
+            descs.iter().any(|d| d.qualified == "mcp__httpmock__echo"),
+            "http tools missing: {descs:?}"
+        );
+        let r = mgr
+            .call("httpmock", "echo", serde_json::json!({ "text": "over http" }))
+            .await
+            .expect("http echo call");
+        assert!(result_text(&r).contains("over http"), "got {r:?}");
+    }
 }

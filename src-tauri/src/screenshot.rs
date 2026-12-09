@@ -113,17 +113,30 @@ pub fn capture() -> Result<Screenshot> {
 /// afterwards we return a clear, actionable error instead of letting the
 /// capture fail with an opaque message (and instead of re-prompting). Never
 /// touches TCC directly.
+/// Per-process one-shot guard for the system prompt (module-level so tests
+/// can observe it without triggering real TCC prompts).
+static ASKED_SCREEN_RECORDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn ensure_screen_recording() -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static ASKED: AtomicBool = AtomicBool::new(false);
-    if !ASKED.swap(true, Ordering::SeqCst) {
-        unsafe {
-            if !CGPreflightScreenCaptureAccess() {
-                CGRequestScreenCaptureAccess();
-            }
-        }
+    ensure_screen_recording_with(
+        || unsafe { CGPreflightScreenCaptureAccess() },
+        || unsafe { CGRequestScreenCaptureAccess() },
+    )
+}
+
+/// Testable core: `preflight()` reads grant state, `request()` fires the
+/// system prompt. The request fires at most once per process (regression:
+/// `ensure_screen_recording` must not re-prompt on every screenshot).
+fn ensure_screen_recording_with(
+    preflight: impl Fn() -> bool,
+    request: impl Fn(),
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    if !ASKED_SCREEN_RECORDING.swap(true, Ordering::SeqCst) && !preflight() {
+        request();
     }
-    if unsafe { CGPreflightScreenCaptureAccess() } {
+    if preflight() {
         return Ok(());
     }
     Err(anyhow!(
@@ -301,5 +314,28 @@ mod tests {
         assert!((fy - 0.5).abs() < 1e-9);
         let (cx, cy) = shot.focus_point(0.0, 0.0);
         assert_eq!((cx, cy), (0.0, 0.0));
+    }
+
+    /// Regression (stress harness, row 10): screen-recording is asked at most
+    /// once per process, even when the grant stays missing across calls.
+    #[test]
+    fn screen_recording_asked_at_most_once_per_process() {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let no_grant = || false;
+        let request = || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        // Two calls: only the first may fire the system prompt.
+        assert!(ensure_screen_recording_with(no_grant, request).is_err());
+        assert!(ensure_screen_recording_with(no_grant, request).is_err());
+        // The static is process-wide, so the count may already be 1 from an
+        // earlier test in the same binary; the invariant is ≤ 1 total across
+        // all failed calls in this process.
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst) <= 1);
+        // Once granted, every call succeeds without re-asking.
+        let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(ensure_screen_recording_with(|| true, request).is_ok());
+        assert!(ensure_screen_recording_with(|| true, request).is_ok());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), before);
     }
 }
