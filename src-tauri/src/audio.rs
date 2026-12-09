@@ -277,6 +277,10 @@ fn worker_amphion(
                 let mut last_activity = Instant::now();
                 let idle_for = Duration::from_secs(crate::amphion::IDLE_MINUTES * 60);
 
+                // REQUIRED: stream captured audio continuously, including
+                // silence (the RMS check below is idle detection only). The
+                // AmphionLive server is frame-driven and never advances on
+                // frames we withhold — do not add VAD gating here.
                 loop {
                     scratch.clear();
                     vpio.pop_captured(&mut scratch);

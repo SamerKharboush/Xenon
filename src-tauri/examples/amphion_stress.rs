@@ -1581,6 +1581,79 @@ fn print_real_steps(steps: &[RealStep]) {
     flush_stdout();
 }
 
+/// Real-time 80 ms frame pacer. The AmphionLive server is frame-driven: it
+/// only steps the model when binary audio arrives, so every wait below keeps
+/// ticking silence frames (or loud frames for barge-in) instead of blocking
+/// on receive alone.
+struct FramePacer {
+    interval: tokio::time::Interval,
+}
+
+impl FramePacer {
+    fn new(started: Instant) -> Self {
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::from_std(started),
+            Duration::from_millis(FRAME_DURATION_MS as u64),
+        );
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self { interval }
+    }
+
+    async fn tick(&mut self) {
+        self.interval.tick().await;
+    }
+}
+
+/// Collects reply text per reply (`reply.text` deltas, completed on
+/// `reply.done`) and prints each finished reply flushed, so the smoke log
+/// shows what the model actually said. Also tracks speaking/yield state.
+#[derive(Default)]
+struct ReplyLog {
+    current: String,
+    replies: Vec<String>,
+    speaking: bool,
+    saw_yield: bool,
+}
+
+impl ReplyLog {
+    fn note(&mut self, text: &str) {
+        let Ok(value) = serde_json::from_str::<Value>(text) else { return };
+        let Some(event) = parse_event(value) else { return };
+        match event {
+            AmphionEvent::ReplyStarted => {
+                self.current.clear();
+                self.speaking = true;
+            }
+            AmphionEvent::ReplyText { delta } => self.current.push_str(&delta),
+            AmphionEvent::Yield { .. } => self.saw_yield = true,
+            AmphionEvent::ReplyDone { reason, text } => {
+                let full = if text.is_empty() { std::mem::take(&mut self.current) } else { text };
+                if !full.is_empty() {
+                    // Deltas already accumulated the same text when the done
+                    // payload repeats it; prefer the done payload.
+                    println!("REPLY (done reason={reason}): {full}");
+                    flush_stdout();
+                    self.replies.push(full);
+                }
+                self.current.clear();
+                self.speaking = false;
+                if reason == "yield" {
+                    self.saw_yield = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn print_partial(&mut self) {
+        if !self.current.is_empty() {
+            println!("REPLY (partial): {}", self.current);
+            flush_stdout();
+            self.current.clear();
+        }
+    }
+}
+
 /// One real-server wire session (CI smoke): `session.start` → utterance →
 /// first PCM patch, barge-in yield, and one delegate turn if the model emits
 /// it. `metrics` rows mirror the mock scenarios (`session_start`,
@@ -1732,21 +1805,27 @@ async fn real_session_once(
     // synthesized 3 s speech-shaped burst.
     let samples = read_wav16k_or_synth(wav);
     let mut audio_began = None;
+    let mut replies = ReplyLog::default();
+    let silence_pcm = f32_to_pcm16(&vec![0.0f32; FRAME_SAMPLES]);
+    let loud_pcm = f32_to_pcm16(&vec![0.9f32; FRAME_SAMPLES]);
 
     // `first_audio` is measured from the last speech frame (end of the
     // utterance) to the first binary PCM patch after it.
     let mut first_pcm_at: Option<Instant> = None;
+    let mut utterance_pacer = FramePacer::new(Instant::now());
     for frame in samples.chunks(FRAME_SAMPLES) {
         // Drain any pending server output first.
         while let Some(Ok(message)) = tokio::time::timeout(Duration::from_millis(1), input.next()).await.ok().flatten() {
             trace_real_event(began, &message);
             match message {
                 tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                    replies.speaking = true;
                     if first_pcm_at.is_none() {
                         first_pcm_at = Some(Instant::now());
                     }
                 }
                 tokio_tungstenite::tungstenite::Message::Text(text) => {
+                    replies.note(&text);
                     if handle_real_tool(&text, &mut out).await.as_deref() == Some("delegate") {
                         note_delegate(steps, metrics, began);
                     }
@@ -1759,55 +1838,71 @@ async fn real_session_once(
         let pcm = f32_to_pcm16(&frame_samples);
         if audio_began.is_none() { audio_began = Some(Instant::now()); }
         out.send(tokio_tungstenite::tungstenite::Message::Binary(pcm)).await?;
-        tokio::time::sleep(Duration::from_millis(FRAME_DURATION_MS as u64)).await;
+        utterance_pacer.tick().await;
     }
     metrics.push_ms("first_audio_total", elapsed_ms(audio_began.unwrap_or(began)));
     let end_of_utterance = Instant::now();
 
-    // Wait for the first PCM patch until the first-audio deadline.
-    let audio_deadline_tokio =
-        tokio::time::Instant::from_std(end_of_utterance + Duration::from_secs(audio_s));
-    while first_pcm_at.is_none() {
-        match tokio::time::timeout_at(audio_deadline_tokio, input.next()).await {
-            Err(_) => break,
-            Ok(None) => {
-                steps[1].finish("FAIL", end_of_utterance);
-                return Err(anyhow!("websocket closed waiting for first audio"));
+    // Wait for the first PCM patch until the first-audio deadline, streaming
+    // paced silence throughout: the server only advances per received frame.
+    let audio_deadline = end_of_utterance + Duration::from_secs(audio_s);
+    let mut audio_pacer = FramePacer::new(Instant::now());
+    let mut audio_protocol_error: Option<anyhow::Error> = None;
+    while first_pcm_at.is_none() && audio_protocol_error.is_none() {
+        if Instant::now() >= audio_deadline {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = audio_pacer.tick() => {
+                if out.send(tokio_tungstenite::tungstenite::Message::Binary(silence_pcm.clone())).await.is_err() {
+                    audio_protocol_error = Some(anyhow!("send silence during first-audio wait"));
+                }
             }
-            Ok(Some(Err(e))) => {
-                steps[1].finish("FAIL", end_of_utterance);
-                return Err(anyhow!(e)).context("receive waiting for first audio");
-            }
-            Ok(Some(Ok(message))) => {
-                trace_real_event(began, &message);
-                match message {
-                    tokio_tungstenite::tungstenite::Message::Binary(_) => {
-                        first_pcm_at = Some(Instant::now());
-                    }
-                    tokio_tungstenite::tungstenite::Message::Text(text) => {
-                        if let Some(error) = real_server_error(&text) {
-                            steps[1].finish("FAIL", end_of_utterance);
-                            return Err(anyhow!("AmphionLive error: {error}"));
+            msg = input.next() => {
+                match msg {
+                    None => audio_protocol_error = Some(anyhow!("websocket closed waiting for first audio")),
+                    Some(Err(e)) => audio_protocol_error = Some(anyhow!(e).context("receive waiting for first audio")),
+                    Some(Ok(message)) => {
+                        trace_real_event(began, &message);
+                        match message {
+                            tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                                replies.speaking = true;
+                                first_pcm_at = Some(Instant::now());
+                            }
+                            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                                if let Some(error) = real_server_error(&text) {
+                                    audio_protocol_error = Some(anyhow!("AmphionLive error: {error}"));
+                                } else {
+                                    replies.note(&text);
+                                    if handle_real_tool(&text, &mut out).await.as_deref() == Some("delegate") {
+                                        note_delegate(steps, metrics, end_of_utterance);
+                                    }
+                                }
+                            }
+                            tokio_tungstenite::tungstenite::Message::Close(_) => {
+                                audio_protocol_error = Some(anyhow!("websocket closed waiting for first audio"));
+                            }
+                            _ => {}
                         }
-                        if handle_real_tool(&text, &mut out).await.as_deref() == Some("delegate") {
-                            note_delegate(steps, metrics, end_of_utterance);
-                        }
                     }
-                    tokio_tungstenite::tungstenite::Message::Close(_) => {
-                        steps[1].finish("FAIL", end_of_utterance);
-                        return Err(anyhow!("websocket closed waiting for first audio"));
-                    }
-                    _ => {}
                 }
             }
         }
     }
+    if let Some(error) = audio_protocol_error {
+        if first_pcm_at.is_none() {
+            steps[1].finish("FAIL", end_of_utterance);
+            return Err(error);
+        }
+    }
     let Some(first_pcm) = first_pcm_at else {
-        // No PCM by the deadline (or VAD never endpointed): trailing silence
-        // may not have been enough. Session start passed, so exit stays 0.
+        // No PCM by the deadline (or VAD never endpointed). Session start
+        // passed, so exit stays 0.
         steps[1].finish("TIMEOUT", end_of_utterance);
         steps[2].skip();
         steps[3].skip();
+        replies.print_partial();
         println!("real_server: no PCM patch received within {audio_s}s");
         flush_stdout();
         let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
@@ -1819,114 +1914,130 @@ async fn real_session_once(
     let _ = first_pcm;
     metrics.push_ms("first_audio", first_audio_ms);
 
-    // Barge-in: blast 2 s of loud audio while it speaks; time the yield.
-    let loud_began = Instant::now();
-    let mut yielded = false;
-    for _ in 0..(2_000 / FRAME_DURATION_MS as u64) {
-        let loud = f32_to_pcm16(&vec![0.9f32; FRAME_SAMPLES]);
-        out.send(tokio_tungstenite::tungstenite::Message::Binary(loud)).await?;
-    }
-    let barge_deadline_tokio =
-        tokio::time::Instant::from_std(loud_began + Duration::from_secs(barge_s));
+    // Barge-in: once the model is speaking (reply.started or PCM, tracked in
+    // `replies`), send ~1.5 s of loud audio real-time paced, then silence;
+    // time from the first loud frame to `yield` / reply.done reason=yield.
+    const LOUD_FRAMES: u64 = 19; // 19 × 80 ms ≈ 1.5 s
+    let barge_phase_began = Instant::now();
+    let barge_deadline = barge_phase_began + Duration::from_secs(barge_s);
+    replies.saw_yield = false;
+    let mut barge_pacer = FramePacer::new(Instant::now());
+    let mut loud_began: Option<Instant> = None;
+    let mut loud_sent: u64 = 0;
     let mut barge_protocol_error: Option<anyhow::Error> = None;
-    while !yielded {
-        match tokio::time::timeout_at(barge_deadline_tokio, input.next()).await {
-            Err(_) => break,
-            Ok(None) => {
-                barge_protocol_error = Some(anyhow!("websocket closed during barge-in wait"));
-                break;
+    while !replies.saw_yield && barge_protocol_error.is_none() {
+        if Instant::now() >= barge_deadline {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = barge_pacer.tick() => {
+                if loud_began.is_none() && (replies.speaking || !replies.replies.is_empty()) {
+                    loud_began = Some(Instant::now());
+                }
+                let frame = if loud_began.is_some() && loud_sent < LOUD_FRAMES {
+                    loud_sent += 1;
+                    loud_pcm.clone()
+                } else {
+                    silence_pcm.clone()
+                };
+                if out.send(tokio_tungstenite::tungstenite::Message::Binary(frame)).await.is_err() {
+                    barge_protocol_error = Some(anyhow!("send during barge-in wait"));
+                }
             }
-            Ok(Some(Err(e))) => {
-                barge_protocol_error = Some(anyhow!(e).context("receive during barge-in wait"));
-                break;
-            }
-            Ok(Some(Ok(message))) => {
-                trace_real_event(began, &message);
-                match message {
-                    tokio_tungstenite::tungstenite::Message::Text(text) => {
-                        if text.contains("\"yield\"") || text.contains("\"reason\":\"yield\"") {
-                            yielded = true;
-                            break;
-                        }
-                        if let Some(error) = real_server_error(&text) {
-                            barge_protocol_error = Some(anyhow!("AmphionLive error: {error}"));
-                            break;
-                        }
-                        if handle_real_tool(&text, &mut out).await.as_deref() == Some("delegate") {
-                            note_delegate(steps, metrics, end_of_utterance);
+            msg = input.next() => {
+                match msg {
+                    None => barge_protocol_error = Some(anyhow!("websocket closed during barge-in wait")),
+                    Some(Err(e)) => barge_protocol_error = Some(anyhow!(e).context("receive during barge-in wait")),
+                    Some(Ok(message)) => {
+                        trace_real_event(began, &message);
+                        match message {
+                            tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                                replies.speaking = true;
+                            }
+                            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                                if let Some(error) = real_server_error(&text) {
+                                    barge_protocol_error = Some(anyhow!("AmphionLive error: {error}"));
+                                } else {
+                                    replies.note(&text);
+                                    if handle_real_tool(&text, &mut out).await.as_deref() == Some("delegate") {
+                                        note_delegate(steps, metrics, end_of_utterance);
+                                    }
+                                }
+                            }
+                            tokio_tungstenite::tungstenite::Message::Close(_) => {
+                                barge_protocol_error = Some(anyhow!("websocket closed during barge-in wait"));
+                            }
+                            _ => {}
                         }
                     }
-                    tokio_tungstenite::tungstenite::Message::Close(_) => {
-                        barge_protocol_error = Some(anyhow!("websocket closed during barge-in wait"));
-                        break;
-                    }
-                    _ => {}
                 }
             }
         }
     }
     if let Some(error) = barge_protocol_error {
-        steps[2].finish("FAIL", loud_began);
+        steps[2].finish("FAIL", loud_began.unwrap_or(barge_phase_began));
         return Err(error);
     }
-    if yielded {
-        let barge_us = loud_began.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        steps[2].finish("PASS", loud_began);
+    if replies.saw_yield {
+        let t0 = loud_began.unwrap_or(barge_phase_began);
+        let barge_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        steps[2].finish("PASS", t0);
         metrics.push_us("barge_in", barge_us);
     } else {
-        steps[2].finish("TIMEOUT", loud_began);
+        steps[2].finish("TIMEOUT", loud_began.unwrap_or(barge_phase_began));
+        replies.print_partial();
         println!("real_server: no yield observed for barge-in within {barge_s}s");
         flush_stdout();
     }
 
-    // Delegate: wait (feeding silence so the thinker keeps advancing) for a
+    // Delegate: wait (paced silence, so the thinker keeps advancing) for a
     // delegate tool_call, unless one was already answered above.
     if steps[3].status == "PENDING" {
         let delegate_began = Instant::now();
-        let delegate_deadline_tokio =
-            tokio::time::Instant::from_std(delegate_began + Duration::from_secs(delegate_s));
+        let delegate_deadline = delegate_began + Duration::from_secs(delegate_s);
+        let mut delegate_pacer = FramePacer::new(Instant::now());
         let mut delegate_error: Option<anyhow::Error> = None;
-        while steps[3].status == "PENDING" {
-            let silence = f32_to_pcm16(&vec![0.0f32; FRAME_SAMPLES]);
-            if out
-                .send(tokio_tungstenite::tungstenite::Message::Binary(silence))
-                .await
-                .is_err()
-            {
-                delegate_error = Some(anyhow!("send silence during delegate wait"));
+        while steps[3].status == "PENDING" && delegate_error.is_none() {
+            if Instant::now() >= delegate_deadline {
                 break;
             }
-            match tokio::time::timeout_at(delegate_deadline_tokio, input.next()).await {
-                Err(_) => break,
-                Ok(None) => {
-                    delegate_error = Some(anyhow!("websocket closed during delegate wait"));
-                    break;
+            tokio::select! {
+                biased;
+                _ = delegate_pacer.tick() => {
+                    if out.send(tokio_tungstenite::tungstenite::Message::Binary(silence_pcm.clone())).await.is_err() {
+                        delegate_error = Some(anyhow!("send silence during delegate wait"));
+                    }
                 }
-                Ok(Some(Err(e))) => {
-                    delegate_error = Some(anyhow!(e).context("receive during delegate wait"));
-                    break;
-                }
-                Ok(Some(Ok(message))) => {
-                    trace_real_event(began, &message);
-                    match message {
-                        tokio_tungstenite::tungstenite::Message::Text(text) => {
-                            if let Some(error) = real_server_error(&text) {
-                                delegate_error = Some(anyhow!("AmphionLive error: {error}"));
-                                break;
-                            }
-                            if handle_real_tool(&text, &mut out).await.as_deref() == Some("delegate") {
-                                note_delegate(steps, metrics, delegate_began);
+                msg = input.next() => {
+                    match msg {
+                        None => delegate_error = Some(anyhow!("websocket closed during delegate wait")),
+                        Some(Err(e)) => delegate_error = Some(anyhow!(e).context("receive during delegate wait")),
+                        Some(Ok(message)) => {
+                            trace_real_event(began, &message);
+                            match message {
+                                tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                                    replies.speaking = true;
+                                }
+                                tokio_tungstenite::tungstenite::Message::Text(text) => {
+                                    if let Some(error) = real_server_error(&text) {
+                                        delegate_error = Some(anyhow!("AmphionLive error: {error}"));
+                                    } else {
+                                        replies.note(&text);
+                                        if handle_real_tool(&text, &mut out).await.as_deref() == Some("delegate") {
+                                            note_delegate(steps, metrics, delegate_began);
+                                        }
+                                    }
+                                }
+                                tokio_tungstenite::tungstenite::Message::Close(_) => {
+                                    delegate_error = Some(anyhow!("websocket closed during delegate wait"));
+                                }
+                                _ => {}
                             }
                         }
-                        tokio_tungstenite::tungstenite::Message::Close(_) => {
-                            delegate_error = Some(anyhow!("websocket closed during delegate wait"));
-                            break;
-                        }
-                        _ => {}
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(FRAME_DURATION_MS as u64)).await;
         }
         if steps[3].status == "PENDING" {
             if let Some(error) = delegate_error {
@@ -1938,7 +2049,7 @@ async fn real_session_once(
             flush_stdout();
         }
     }
-
+    replies.print_partial();
     let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
     let _ = out.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
     Ok(())
@@ -1967,6 +2078,7 @@ where
         .is_ok();
     sent.then_some(name)
 }
+
 fn send_tool_text(result: &str) -> String {
     serde_json::json!({"type": "input.text", "role": "tool", "text": result}).to_string()
 }
@@ -2085,4 +2197,44 @@ async fn scenario_soak_realtime(secs: u64, metrics: &mut Metrics, iterations: us
     .await;
     let _ = std::fs::remove_dir_all(&app_dir);
     result
+}
+
+#[cfg(test)]
+mod real_pacer_tests {
+    use super::*;
+
+    /// Frame count over a short real-time window ≈ elapsed / 80 ms
+    /// (first tick immediate, then every 80 ms).
+    #[tokio::test]
+    async fn pacer_ticks_about_every_80ms() {
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(start);
+        let mut ticks = 0u64;
+        while start.elapsed() < Duration::from_millis(480) {
+            pacer.tick().await;
+            ticks += 1;
+            assert!(ticks <= 20, "pacer ticked too fast: {ticks}");
+        }
+        assert!(
+            (5..=7).contains(&ticks),
+            "expected ~6 ticks in 480 ms, got {ticks}"
+        );
+    }
+
+    #[test]
+    fn reply_log_collects_deltas_and_done_text() {
+        let mut log = ReplyLog::default();
+        log.note(r#"{"type":"reply.started"}"#);
+        assert!(log.speaking);
+        log.note(r#"{"type":"reply.text","delta":"What time "} "#);
+        log.note(r#"{"type":"reply.text","delta":"is it?"}"#);
+        log.note(r#"{"type":"reply.done","reason":"done","text":""}"#);
+        assert_eq!(log.replies, vec!["What time is it?".to_string()]);
+        assert!(!log.speaking);
+
+        log.note(r#"{"type":"reply.started"}"#);
+        log.note(r#"{"type":"reply.done","reason":"yield","text":"stopped"}"#);
+        assert_eq!(log.replies.len(), 2);
+        assert!(log.saw_yield);
+    }
 }

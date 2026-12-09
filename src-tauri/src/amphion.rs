@@ -1084,6 +1084,10 @@ pub async fn run_once_ws(
 
         let audio_sink = sink.clone();
         let audio_stop_tx = audio_stop.clone();
+        // REQUIRED: forward every captured frame, including silence, with no
+        // VAD gating. The AmphionLive server is frame-driven — it only steps
+        // the model when binary audio arrives — so withholding silent frames
+        // would freeze inference mid-reply.
         let audio_task = tokio::spawn(async move {
             while !audio_stop_tx.load(Ordering::SeqCst) {
                 match audio_rx.recv().await {
