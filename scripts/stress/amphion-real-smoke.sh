@@ -83,6 +83,9 @@ fi
 
 cd "$RUNTIME_ROOT" || exit 0
 
+# macOS has no coreutils `timeout`; perl ships with the OS.
+run_with_timeout() { local secs="$1"; shift; perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$secs" "$@"; }
+
 # --- download pinned models with the pack's own python ---------------------
 export HF_HOME="${HF_HOME_OVERRIDE:-$WORK_DIR/hf}"
 mkdir -p "$HF_HOME"
@@ -154,7 +157,7 @@ note "### mac/run_wav.py (15 min cap)"
 note ""
 note '```'
 if command -v /usr/bin/time >/dev/null 2>&1; then
-  timeout 15m /usr/bin/time -l env \
+  run_with_timeout 900 /usr/bin/time -l env \
     PYTHONHOME="$RUNTIME_ROOT/python" \
     PYTHONPATH="$RUNTIME_ROOT/site-packages" \
     PYTHONNOUSERSITE=1 \
@@ -168,7 +171,7 @@ if command -v /usr/bin/time >/dev/null 2>&1; then
   RUNWAV_STATUS=${PIPESTATUS[0]}
   PEAK_RSS="$(awk '/maximum resident set size/ {print $1}' "$WORK_DIR/runwav-time.txt" | tail -1)"
 else
-  timeout 15m env \
+  run_with_timeout 900 env \
     PYTHONHOME="$RUNTIME_ROOT/python" \
     PYTHONPATH="$RUNTIME_ROOT/site-packages" \
     PYTHONNOUSERSITE=1 \
@@ -243,7 +246,7 @@ if [[ -n "$HEALTH_OK" ]]; then
   note "- \`/healthz\`: ready on 127.0.0.1:$PORT"
   note ""
   note '```'
-  timeout 15m env \
+  run_with_timeout 900 env \
     AMPHION_REAL_SERVER_URL="ws://127.0.0.1:$PORT/ws/amphionlive" \
     AMPHION_REAL_SERVER_WAV="$WAV" \
     "$STRESS" --real-server "ws://127.0.0.1:$PORT/ws/amphionlive" \
