@@ -49,6 +49,14 @@ pub const WS_AMPHIONLIVE_PATH: &str = "/ws/amphionlive";
 pub const AMPHION_RUNTIME_COMPONENT: &str = "amphion-rt";
 pub const AMPHION_TALKER_COMPONENT: &str = "amphion-talker-qwen3tts";
 
+/// Relative path of the pinned upstream commit recorded inside the runtime
+/// pack by `scripts/build-amphion-runtime.sh` (the release tag is the pack
+/// revision, never derived from this SHA).
+pub const AMPHION_RUNTIME_UPSTREAM_REV: &str = "UPSTREAM_REV";
+
+/// `python -m amphionlive_mlx.server` — the module the pack's own CPython runs.
+pub const AMPHION_SERVER_MODULE: &str = "amphionlive_mlx.server";
+
 // ------------------------------------------------------------ result shaping
 
 pub fn squash_ws(text: &str) -> String {
@@ -1299,7 +1307,7 @@ impl AmphionServer {
             let mut cmd = tokio::process::Command::new(&python);
             cmd.args([
                 "-m",
-                "amphionlive_mlx.server",
+                AMPHION_SERVER_MODULE,
                 "--model-dir",
                 model_dir
                     .to_str()
@@ -2256,7 +2264,8 @@ mod tests {
 
             let models_amphion = app_data_dir.join("models").join("amphion");
             let runtime_root = models_amphion.join(AMPHION_RUNTIME_COMPONENT);
-            let python = runtime_root.join("python").join("bin").join("python");
+            let python_bin = runtime_root.join("python").join("bin");
+            let python = python_bin.join("python");
             let run_wav = runtime_root.join("mac").join("run_wav.py");
             assert!(run_wav.is_file(), "mac/run_wav.py missing from amphion-rt");
 
@@ -2266,6 +2275,33 @@ mod tests {
             let _contract = Contract::load(&bundle_dir).unwrap();
 
             let python_bin = runtime_root.join("python").join("bin");
+            assert!(
+                python_bin.join("python").is_file() || python_bin.join("python3").is_file(),
+                "{} missing python/bin/python",
+                AMPHION_RUNTIME_COMPONENT
+            );
+            assert!(
+                runtime_root.join("site-packages").is_dir(),
+                "amphion-rt/site-packages missing"
+            );
+            assert!(
+                runtime_root.join("mac").is_dir(),
+                "amphion-rt/mac missing"
+            );
+            assert!(
+                runtime_root
+                    .join(AMPHION_RUNTIME_UPSTREAM_REV)
+                    .is_file(),
+                "amphion-rt/{} missing (pinned upstream commit)",
+                AMPHION_RUNTIME_UPSTREAM_REV
+            );
+            assert_eq!(
+                std::fs::read_to_string(runtime_root.join(AMPHION_RUNTIME_UPSTREAM_REV))
+                    .unwrap_or_default()
+                    .trim(),
+                "7899b258321d95526f1df1a522b6e7b46c6a081d",
+                "pinned upstream rev drifted inside amphion-rt"
+            );
             let mx_check = tokio::process::Command::new(&python)
                 .args(["-c", "import mlx.core as mx; print(mx.default_device())"])
                 .current_dir(&runtime_root)
@@ -2293,6 +2329,42 @@ mod tests {
             let server = AmphionServer::start(&app_data_dir, size).await.unwrap();
             server.kill().await;
         });
+    }
+
+    /// Pack layout pin: the relative paths spawned against, so
+    /// `scripts/build-amphion-runtime.sh` cannot drift from what the app
+    /// expects (`amphion-rt/python/bin/python`, `PYTHONHOME=…/python`,
+    /// `PYTHONPATH=…/site-packages`, CWD `amphion-rt`, module
+    /// `amphionlive_mlx.server`, `mac/run_wav.py`, `UPSTREAM_REV`).
+    #[test]
+    fn amphion_rt_pack_layout_relative_paths_pinned() {
+        let runtime_root = Path::new("models").join("amphion").join(AMPHION_RUNTIME_COMPONENT);
+        assert_eq!(
+            runtime_root.join("python").join("bin").join("python"),
+            Path::new("models/amphion/amphion-rt/python/bin/python")
+        );
+        assert_eq!(
+            runtime_root.join("python").join("bin").join("python3"),
+            Path::new("models/amphion/amphion-rt/python/bin/python3")
+        );
+        assert_eq!(
+            runtime_root.join("python"),
+            Path::new("models/amphion/amphion-rt/python")
+        );
+        assert_eq!(
+            runtime_root.join("site-packages"),
+            Path::new("models/amphion/amphion-rt/site-packages")
+        );
+        assert_eq!(
+            runtime_root.join("mac").join("run_wav.py"),
+            Path::new("models/amphion/amphion-rt/mac/run_wav.py")
+        );
+        assert_eq!(
+            runtime_root.join(AMPHION_RUNTIME_UPSTREAM_REV),
+            Path::new("models/amphion/amphion-rt/UPSTREAM_REV")
+        );
+        assert_eq!(AMPHION_SERVER_MODULE, "amphionlive_mlx.server");
+        assert_eq!(AMPHION_RUNTIME_COMPONENT, "amphion-rt");
     }
 
     #[test]

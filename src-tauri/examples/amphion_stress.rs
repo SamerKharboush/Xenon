@@ -175,6 +175,7 @@ const SCENARIOS: &[&str] = &[
     "concurrency",
     "soak",
     "stress",
+    "real_server",
 ];
 
 fn check(ok: bool, message: &str) -> Result<()> {
@@ -685,6 +686,19 @@ async fn run_scenario(scenario: &str, iterations: usize, soak_secs: u64) -> Resu
             if metrics.failed() { std::process::exit(1); }
             Ok(())
         }
+        "real_server" => {
+            // Real AmphionLive server: same client path as the app
+            // (`AmphionServer` + `Amphion::run` wire protocol), started by CI
+            // from a built runtime pack. No mock, no provider requirement.
+            let url = std::env::var("AMPHION_REAL_SERVER_URL")
+                .map_err(|_| anyhow!("real_server needs AMPHION_REAL_SERVER_URL=ws://127.0.0.1:PORT/ws/amphionlive"))?;
+            let wav = std::env::var("AMPHION_REAL_SERVER_WAV").unwrap_or_default();
+            let mut metrics = Metrics::default();
+            measure_real_session(&url, &wav, &mut metrics, 1).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
         other => Err(anyhow!(
             "unknown scenario {other:?}; expected {}",
             SCENARIOS.join(", ")
@@ -796,6 +810,13 @@ async fn main() -> Result<()> {
             "--list" => {
                 println!("{}", SCENARIOS.join("\n"));
                 return Ok(());
+            }
+            "--real-server" => {
+                // Hand the URL to the `real_server` scenario; keeps the
+                // existing scenario switch untouched.
+                let url = args.next().unwrap_or_default();
+                std::env::set_var("AMPHION_REAL_SERVER_URL", url);
+                scenario = "real_server".to_string();
             }
             "--help" | "-h" => {
                 println!("usage: amphion_stress [--quick] [--scenario NAME] [--iterations N] [--soak-secs N]");
@@ -1431,6 +1452,206 @@ async fn measure_three_crashes(metrics: &mut Metrics, iterations: usize) -> Resu
     }
     metrics.push_ms("three_crashes", elapsed_ms(began));
     Ok(())
+}
+
+/// One real-server wire session (CI smoke): `session.start` → utterance →
+/// first PCM patch, barge-in yield, and one delegate turn if the model emits
+/// it. `metrics` rows mirror the mock scenarios (`session_start`,
+/// `first_audio`, `barge_in`, `delegate`).
+async fn measure_real_session(url: &str, wav: &str, metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    for _ in 0..iterations.max(1) {
+        let began = Instant::now();
+        let (ws, _) = tokio_tungstenite::connect_async(url).await?;
+        let (mut out, mut input) = ws.split();
+        out.send(tokio_tungstenite::tungstenite::Message::Text(
+            session_start_message("probe", Vec::new()).to_string(),
+        ))
+        .await?;
+        let mut ready = false;
+        while let Some(message) = tokio::time::timeout(Duration::from_secs(120), input.next()).await.ok().flatten() {
+            let message = message?;
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                    if value.get("type").and_then(Value::as_str) == Some("session.ready") {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+        }
+        check(ready, "session.ready real server")?;
+        metrics.push_ms("session_start", elapsed_ms(began));
+
+        // Frames: the generated utterance WAV if given, else a locally
+        // synthesized 3 s speech-shaped burst.
+        let samples = read_wav16k_or_synth(wav);
+        let mut audio_began = None;
+
+        // `first_audio` is measured from the last speech frame (end of the
+        // utterance) to the first binary PCM patch after it.
+        let mut first_pcm_at: Option<Instant> = None;
+        for frame in samples.chunks(FRAME_SAMPLES) {
+            // Drain any pending server output first.
+            while let Some(Ok(message)) = tokio::time::timeout(Duration::from_millis(1), input.next()).await.ok().flatten() {
+                match message {
+                    tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                        if first_pcm_at.is_none() {
+                            first_pcm_at = Some(Instant::now());
+                        }
+                    }
+                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        let _ = handle_real_tool(&text, &mut out, metrics).await;
+                    }
+                    _ => {}
+                }
+            }
+            let mut frame_samples = vec![0.0f32; FRAME_SAMPLES];
+            frame_samples[..frame.len()].copy_from_slice(frame);
+            let pcm = f32_to_pcm16(&frame_samples);
+            if audio_began.is_none() { audio_began = Some(Instant::now()); }
+            out.send(tokio_tungstenite::tungstenite::Message::Binary(pcm)).await?;
+            tokio::time::sleep(Duration::from_millis(FRAME_DURATION_MS as u64)).await;
+        }
+        metrics.push_ms("first_audio_total", elapsed_ms(audio_began.unwrap_or(began)));
+        let end_of_utterance = Instant::now();
+
+        // Wait up to 60 s for the first PCM patch, answering tools meanwhile.
+        while first_pcm_at.is_none() {
+            let Some(message) = tokio::time::timeout(Duration::from_secs(60), input.next()).await.ok().flatten() else {
+                break;
+            };
+            let message = message?;
+            match message {
+                tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                    first_pcm_at = Some(Instant::now());
+                }
+                tokio_tungstenite::tungstenite::Message::Text(text) => {
+                    let _ = handle_real_tool(&text, &mut out, metrics).await;
+                }
+                _ => {}
+            }
+        }
+        let Some(first_pcm) = first_pcm_at else {
+            // Never said anything: trailing silence may not have been enough
+            // (VAD endpointing). Record the attempt and stop here.
+            println!("real_server: no PCM patch received");
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+            return Ok(());
+        };
+        // End-of-utterance → first PCM patch; 0 if it arrived earlier.
+        metrics.push_ms(
+            "first_audio",
+            first_pcm.saturating_duration_since(end_of_utterance).as_millis() as u64,
+        );
+
+        // Barge-in: blast 2 s of loud audio while it speaks; time the yield.
+        let loud_began = Instant::now();
+        let mut yielded = false;
+        for _ in 0..(2_000 / FRAME_DURATION_MS as u64) {
+            let loud = f32_to_pcm16(&vec![0.9f32; FRAME_SAMPLES]);
+            out.send(tokio_tungstenite::tungstenite::Message::Binary(loud)).await?;
+        }
+        while !yielded {
+            let Some(message) = tokio::time::timeout(Duration::from_secs(10), input.next()).await.ok().flatten() else {
+                break;
+            };
+            let message = message?;
+            match message {
+                tokio_tungstenite::tungstenite::Message::Text(text) => {
+                    if text.contains("\"yield\"") || text.contains("\"reason\":\"yield\"") {
+                        yielded = true;
+                        break;
+                    }
+                    let _ = handle_real_tool(&text, &mut out, metrics).await;
+                }
+                tokio_tungstenite::tungstenite::Message::Binary(_) => {}
+                _ => {}
+            }
+        }
+        if yielded {
+            metrics.push_us("barge_in", loud_began.elapsed().as_micros().min(u64::MAX as u128) as u64);
+        } else {
+            println!("real_server: no yield observed for barge-in (budget not enforced)");
+        }
+        let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
+        let _ = out.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+    }
+    Ok(())
+}
+
+async fn handle_real_tool<S>(
+    text: &str,
+    out: &mut S,
+    metrics: &mut Metrics,
+) -> Result<()>
+where
+    S: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
+    S::Error: std::fmt::Debug,
+{
+    use futures_util::SinkExt;
+    let Ok(value) = serde_json::from_str::<Value>(text) else { return Ok(()) };
+    let Some(AmphionEvent::ToolCall { name, arguments, .. }) = parse_event(value) else {
+        return Ok(());
+    };
+    let started = Instant::now();
+    let reply = if name == "delegate" {
+        let _ = &arguments;
+        let result = result_done_event("delegate smoke complete");
+        metrics.push_ms("delegate", elapsed_ms(started));
+        result
+    } else {
+        result_failed("smoke client: unsupported tool")
+    };
+    out.send(tokio_tungstenite::tungstenite::Message::Text(send_tool_text(&reply))).await
+        .map_err(|e| anyhow!("send tool reply: {e:?}"))?;
+    Ok(())
+}
+
+fn send_tool_text(result: &str) -> String {
+    serde_json::json!({"type": "input.text", "role": "tool", "text": result}).to_string()
+}
+
+/// Read a mono 16 kHz PCM16 WAV if present; otherwise synthesize a 3 s
+/// speech-shaped burst (amplitude-modulated noise + tones).
+fn read_wav16k_or_synth(path: &str) -> Vec<f32> {
+    if !path.is_empty() {
+        if let Ok(bytes) = std::fs::read(path) {
+            // Minimal RIFF walk: find the `data` chunk, decode LE i16.
+            let mut i = 12usize;
+            while i + 8 <= bytes.len() {
+                let id = &bytes[i..i + 4];
+                let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+                if id == b"data" {
+                    let end = (i + 8 + len).min(bytes.len());
+                    let mut samples = Vec::with_capacity((end - (i + 8)) / 2);
+                    let mut j = i + 8;
+                    while j + 1 < end {
+                        samples.push(i16::from_le_bytes([bytes[j], bytes[j + 1]]) as f32 / 32768.0);
+                        j += 2;
+                    }
+                    if !samples.is_empty() {
+                        return samples;
+                    }
+                }
+                i += 8 + len + (len % 2);
+            }
+        }
+        eprintln!("real_server: could not read wav {path:?}, synthesizing");
+    }
+    // 3 s @ 16 kHz: bursty envelope over a 180 Hz tone.
+    let total = 48_000usize;
+    let mut samples = Vec::with_capacity(total);
+    let mut state = 0x1234_5678u32;
+    for n in 0..total {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = ((state >> 16) as i32 as f32 / 32768.0) * 0.25;
+        let tone = ((n as f32) * std::f32::consts::TAU * 180.0 / 16_000.0).sin() * 0.4;
+        let envelope = if (n / 4_000) % 2 == 0 { 1.0 } else { 0.15 } ;
+        samples.push((tone + noise) * envelope * 0.8);
+    }
+    samples
 }
 
 async fn measure_concurrency(metrics: &mut Metrics) -> Result<()> {

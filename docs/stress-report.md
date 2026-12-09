@@ -575,9 +575,10 @@ never skipping — if the fixture is missing or drifted; it asserts
 and `PYTHON_BUILD_STANDALONE_SHA256` =
 `2489be68bae32f9537f3eea1942f975db9dde5d7b75da35e94adca97657e3c90`.
 `.github/workflows/amphion-runtime.yml` carries the same pinned literals
-(no `secrets.PYTHON_BUILD_STANDALONE_*`), `contents: write`, a `macos-14`
+(no `secrets.PYTHON_BUILD_STANDALONE_*`), `contents: write`, a `macos-15`
 build job (requirements.lock freshness via `uv pip compile
---generate-hashes`, `bash -n`, shellcheck, build+verify, `--quick` stress,
+--generate-hashes`, `bash -n`, shellcheck installed via brew when missing
+(best-effort), build+verify, `--quick` stress,
 sha256 + size to `$GITHUB_STEP_SUMMARY`), and an `engine.yml`-style release
 job (`gh release create` / `upload --clobber` with `GH_TOKEN`, tag
 `amphion-rt-<rev>`, artifact `xenon-amphion-rt-<rev>-arm64.tar.gz` + `.sha256`).

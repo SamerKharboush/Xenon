@@ -23,21 +23,51 @@ URL + sha256 env `PYTHON_BUILD_STANDALONE_URL` /
 3.12; `UV_MACOS_VERSION=14`; generated `scripts/amphion-runtime/requirements.in`
 → `requirements.lock`; `uv pip compile --generate-hashes`; `uv pip install
 --require-hashes`; `pip check`; `mx.default_device`; `mlx`, `mlx-lm`,
-`mlx-audio`, `mac/run_wav.py`; packed + relocated clean-env checks; `shellcheck`;
-`bash -n`; license scan (`LICENSE*`, `NOTICE*`, `LICENCE*`, `LICENSES/`,
-`.dist-info/RECORD`, `.dist-info/LICENSE*`, `.dist-info/NOTICE*`); shellcheck.
-`.github/workflows/amphion-runtime.yml` repeats + uploads
-`xenon-amphion-rt-<rev>-arm64.tar.gz` + `.sha256`; artifact directory
-`amphion-rt-<rev>`. Runtime pack `amphion-rt/python`, `site-packages`, `mac`,
-`LICENSES`.
+`mlx-audio`, `mac/run_wav.py`; packed + relocated clean-env checks; `shellcheck`
+(installed with `brew install shellcheck` in CI; skipped with a notice if brew
+fails — never failing the build); `bash -n`; license gate
+`scripts/amphion-runtime/licence-gate.py`, which fails the job on GPL/AGPL (any
+version) in any installed distribution's `License` / `License-Expression` /
+classifiers and accepts LGPL only for distributions listed in
+`scripts/amphion-runtime/licence-allow.txt` (empty by default), printing the
+full licence table to the job summary; license preservation (`LICENSE*`,
+`NOTICE*`, `LICENCE*`, `LICENSES/`, `.dist-info/RECORD`, `.dist-info/LICENSE*`,
+`.dist-info/NOTICE*`).
 
-Publish only after sha256 + size + file + URL verified. Fill `amphion-rt`
-`file`, `url`, `sha256`, `size`, per-file sha256 if applicable, remove `_comment`
-TODO; verify `amphion-rt` sha256 TODO. Keep `frontend_contract_sha256` linkage
-and `mac/run_wav.py`. Real Apple Silicon smoke `amphion_live_real_pack_smoke`
-`#[ignore]`, `cargo test amphion_live_real_pack_smoke -- --ignored`; verify
-`session.ready`, `output_sample_rate`, `frame_ms`, `frontend_contract`,
-`mx.default_device`, `mlx`, `mlx-lm`, `mlx-audio`, real output, latency/RSS;
+### Publishing a pack revision
+
+`.github/workflows/amphion-runtime.yml` runs on the tag push
+`amphion-rt-rN` (branch pushes to `ci/amphion-rt` and `workflow_dispatch` build
++ smoke only, no release; the release job runs only for tags).
+
+1. **Build + publish**: pushing tag `amphion-rt-rN` makes CI set
+   `PACK_REV=rN` (the tag suffix — never derived from the upstream SHA; branch
+   builds use `ci-<short sha>`), build the pack, record the pinned upstream
+   commit in `amphion-rt/UPSTREAM_REV`, run the license gate + stress gates, and
+   publish a GitHub release whose **tag is the pushed tag exactly**
+   (`amphion-rt-rN`) with assets `xenon-amphion-rt-rN-arm64.tar.gz` +
+   `.sha256`. Release notes carry the upstream `AMPHIONLIVE_REV`.
+2. **Manifest**: copy `sha256`, `size`, `url`, and `file` from the release
+   summary into the `amphion-rt` entry of `src-tauri/assets/pack-manifest.json`,
+   and remove its `_comment` TODO. Keep `schema=2`, `serial=4`.
+3. **Bump serial + sign**: bump `serial` in the manifest (no rollback per
+   ADR-0010), then sign it with `scripts/sign-manifest.sh`
+   (`XENON_MANIFEST_KEY`, never committed) and publish via the manifest
+   workflow.
+
+Runtime pack layout: `amphion-rt/python`, `site-packages`, `mac`, `LICENSES`,
+`UPSTREAM_REV`; pinned by the Rust test
+`amphion::tests::amphion_rt_pack_layout_relative_paths_pinned` and
+`src-tauri/src/amphion.rs` (`AMPHION_RUNTIME_UPSTREAM_REV`,
+`AMPHION_SERVER_MODULE`).
+
+Publish only after sha256 + size + file + URL verified, with the license gate
+green and the manifest `serial` bumped + signed per ADR-0010. Keep
+`frontend_contract_sha256` linkage and `mac/run_wav.py`. Real Apple Silicon
+smoke `amphion_live_real_pack_smoke` `#[ignore]`, `cargo test
+amphion_live_real_pack_smoke -- --ignored`; verify `session.ready`,
+`output_sample_rate`, `frame_ms`, `frontend_contract`, `mx.default_device`,
+`mlx`, `mlx-lm`, `mlx-audio`, real output, latency/RSS;
 `docs/stress-report.md`, `docs/adr/0013-amphionlive-runtime-pack.md`,
 `THIRD_PARTY_NOTICES.md`. No claims without output. No Python in app/tests;
 optional pack-local Python only. No commits/pushes from automated tasks unless

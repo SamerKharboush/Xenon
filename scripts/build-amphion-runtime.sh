@@ -10,12 +10,19 @@
 #   AMPHIONLIVE_REPO_DIR              checkout @ AMPHIONLIVE_REV
 #   AMPHIONLIVE_REPO_URL              default: https://github.com/AmphionTeam/AmphionLive.git
 #   AMPHIONLIVE_REV                   default pinned upstream commit
+#   PACK_REV                          pack revision; tag suffix (`amphion-rt-r3` -> `r3`)
+#                                    or branch build (`ci-<short sha>`). Never
+#                                    derived from the upstream SHA.
 #   OUT_DIR                           output directory (default: dist)
 #
+# The pinned upstream commit is AMPHIONLIVE_REV: it is recorded inside the
+# pack as `amphion-rt/UPSTREAM_REV` (the release tag is the pack revision,
+# never a commit hash).
+#
 # Output:
-#   amphion-rt-<rev>/
-#   xenon-amphion-rt-<rev>-arm64.tar.gz
-#   xenon-amphion-rt-<rev>-arm64.tar.gz.sha256
+#   amphion-rt-<PACK_REV>/
+#   xenon-amphion-rt-<PACK_REV>-arm64.tar.gz
+#   xenon-amphion-rt-<PACK_REV>-arm64.tar.gz.sha256
 
 set -euo pipefail
 
@@ -30,6 +37,7 @@ RUNTIME_DIR="$SCRIPT_DIR/amphion-runtime"
 AMPHIONLIVE_REPO_URL="${AMPHIONLIVE_REPO_URL:-https://github.com/AmphionTeam/AmphionLive.git}"
 AMPHIONLIVE_REV="${AMPHIONLIVE_REV:-7899b258321d95526f1df1a522b6e7b46c6a081d}"
 AMPHIONLIVE_REPO_DIR="${AMPHIONLIVE_REPO_DIR:-}"
+PACK_REV="${PACK_REV:-local}"
 PYTHON_BUILD_STANDALONE_URL="${PYTHON_BUILD_STANDALONE_URL:-https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only.tar.gz}"
 PYTHON_BUILD_STANDALONE_SHA256="${PYTHON_BUILD_STANDALONE_SHA256:-2489be68bae32f9537f3eea1942f975db9dde5d7b75da35e94adca97657e3c90}"
 PYTHON_BUILD_STANDALONE_ARCHIVE="${PYTHON_BUILD_STANDALONE_ARCHIVE:-}"
@@ -48,6 +56,9 @@ die() { echo "error: $*" >&2; exit 1; }
 [[ -n "$PYTHON_BUILD_STANDALONE_SHA256" ]] || die "PYTHON_BUILD_STANDALONE_SHA256 is required"
 [[ "$PYTHON_BUILD_STANDALONE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || die "PYTHON_BUILD_STANDALONE_SHA256 must be 64 hex chars"
 [[ -f "$RUNTIME_DIR/requirements.lock" ]] || die "missing $RUNTIME_DIR/requirements.lock"
+# PACK_REV becomes the artifact name and release-note identity; keep it a
+# single safe path component (tag suffix or `ci-<short sha>`).
+[[ "$PACK_REV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "PACK_REV must match [A-Za-z0-9][A-Za-z0-9._-]*: $PACK_REV"
 
 need tar
 need git
@@ -122,7 +133,7 @@ if [[ -d "$AMPHIONLIVE_REPO_DIR/.git" ]]; then
 fi
 
 # --- pack-local runtime ------------------------------------------------------
-PACK="$WORK/amphion-rt-$AMPHIONLIVE_REV"
+PACK="$WORK/amphion-rt-$PACK_REV"
 RUNTIME="$PACK/amphion-rt"
 SITE_PACKAGES="$RUNTIME/site-packages"
 mkdir -p "$RUNTIME" "$SITE_PACKAGES" "$RUNTIME/mac" "$PACK"
@@ -163,6 +174,9 @@ fi
 
 # `mac/run_wav.py` is required verification material shipped in `amphion-rt`.
 [[ -f "$RUNTIME/mac/run_wav.py" ]] || die "mac/run_wav.py missing from runtime pack"
+
+# Record the pinned upstream commit inside the pack (release notes repeat it).
+printf '%s\n' "$AMPHIONLIVE_REV" > "$RUNTIME/UPSTREAM_REV"
 
 # Hard verification against the *packed* tree, not a source checkout. This
 # exercises `mlx`, `mlx-lm`, `mlx-audio`, `mx.default_device`, AmphionLive
@@ -232,6 +246,7 @@ fi
 # Keep a manifest for CI license scan / release review.
 {
   echo "# AmphionLive runtime-pack license scan"
+  echo "pack_rev=$PACK_REV"
   echo "upstream_rev=$AMPHIONLIVE_REV"
   echo "python_build_standalone_release=${PYTHON_BUILD_STANDALONE_RELEASE:-unspecified}"
   echo
@@ -244,16 +259,21 @@ fi
 
 # ---------------------------------------------------------------- artifact ---
 mkdir -p "$OUT_DIR"
-ARTIFACT_BASE="xenon-amphion-rt-$AMPHIONLIVE_REV-arm64.tar.gz"
+ARTIFACT_BASE="xenon-amphion-rt-$PACK_REV-arm64.tar.gz"
 ARTIFACT="$OUT_DIR/$ARTIFACT_BASE"
-PACKED_ROOT_NAME="amphion-rt-$AMPHIONLIVE_REV"
+PACKED_ROOT_NAME="amphion-rt-$PACK_REV"
 mv "$RUNTIME" "$WORK/amphion-rt"
 mkdir -p "$WORK/package/$PACKED_ROOT_NAME"
 mv "$WORK/amphion-rt" "$WORK/package/$PACKED_ROOT_NAME/amphion-rt"
 
-# Build a runtime-root archive. Both `amphion-rt/...` inside a `amphion-rt-<rev>`
-# directory and direct `amphion-rt/...` extraction layouts are documented in
-# ADR-0013; `amphion-rt` itself contains `python`, `site-packages`, `mac`.
+# Build a runtime-root archive: the tar root is `amphion-rt/` (inside it:
+# `python`, `site-packages`, `mac`, `LICENSES`, `UPSTREAM_REV`). `pack.rs`
+# extracts it and merges the single top dir into its `amphion-rt` component
+# directory, which is the layout `src-tauri/src/amphion.rs` spawns against:
+# `amphion-rt/python/bin/python`, `PYTHONHOME=…/python`,
+# `PYTHONPATH=…/site-packages`, CWD `amphion-rt`, module `amphionlive_mlx.server`,
+# `mac/run_wav.py`. Both nested and direct extraction layouts are documented in
+# ADR-0013; the nested root dir is named by PACK_REV, not the upstream SHA.
 tar -czf "$ARTIFACT" -C "$WORK/package/$PACKED_ROOT_NAME" amphion-rt
 
 (
