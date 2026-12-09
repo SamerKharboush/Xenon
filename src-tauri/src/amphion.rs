@@ -814,6 +814,120 @@ pub fn output_patch_to_sink_samples(
     crate::audio_dsp::resample_linear(&samples, output_sample_rate, sink_rate)
 }
 
+/// Short ground-truth block appended to the session instructions so the model
+/// never has to guess the current date/time. Pure formatting on an injected
+/// clock + timezone name + locale (unit-tested); see
+/// [`instructions_with_session_context`] for the live-clock wiring.
+pub fn session_context_block(now: chrono::DateTime<chrono::Local>, tz_name: &str, locale: &str) -> String {
+    format!(
+        "Current context (provided by Xenon at session start; treat as ground truth for the current date and time):\n\
+         - Date: {date}\n\
+         - Time: {time}\n\
+         - Timezone: {tz} (UTC{offset})\n\
+         - Locale: {locale}\n\
+         For anything time-sensitive beyond the above, or anything on the user's computer, use the `delegate` tool instead of guessing.",
+        date = now.format("%A, %B %-d, %Y"),
+        time = now.format("%H:%M:%S"),
+        tz = tz_name,
+        offset = now.format("%:z"),
+        locale = locale,
+    )
+}
+
+fn valid_tz_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '.'))
+}
+
+/// Resolve an IANA timezone name: `TZ` env first (POSIX forms truncated at
+/// the first comma, `zoneinfo/` prefixes unwrapped), then the
+/// `/etc/localtime` symlink target, then the UTC-offset fallback.
+fn resolve_tz_name(tz_env: Option<&str>, localtime_target: Option<&Path>, offset_fallback: &str) -> String {
+    let from_zoneinfo = |s: &str| -> Option<String> {
+        s.rsplit("zoneinfo/").next().filter(|rest| valid_tz_name(rest)).map(str::to_string)
+    };
+    if let Some(raw) = tz_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let raw = raw.strip_prefix(':').unwrap_or(raw);
+        let raw = raw.split(',').next().unwrap_or(raw);
+        if let Some(name) = from_zoneinfo(raw).filter(|name| name.contains('/')) {
+            return name;
+        }
+        if valid_tz_name(raw) {
+            return raw.to_string();
+        }
+    }
+    if let Some(target) = localtime_target {
+        if let Some(name) = target.to_str().and_then(from_zoneinfo) {
+            return name;
+        }
+    }
+    offset_fallback.to_string()
+}
+
+fn local_timezone_name(now: &chrono::DateTime<chrono::Local>) -> String {
+    let link = std::fs::read_link("/etc/localtime").ok();
+    resolve_tz_name(
+        std::env::var("TZ").ok().as_deref(),
+        link.as_deref(),
+        &format!("UTC{}", now.format("%:z")),
+    )
+}
+
+/// Normalize a locale env value (`en_US.UTF-8@euro` → `en-US`), or `None` if
+/// it is not a plausible `language[-REGION]` tag.
+fn normalize_locale(raw: &str) -> Option<String> {
+    let head = raw.trim().split(['.', '@']).next()?.trim();
+    if head.len() < 2 || head.len() > 35 {
+        return None;
+    }
+    let normalized: String = head.chars().map(|c| if c == '_' { '-' } else { c }).collect();
+    if normalized
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && normalized.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+fn user_locale() -> String {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(var) {
+            if let Some(locale) = normalize_locale(&value) {
+                return locale;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLocale"])
+        .output()
+    {
+        if let Some(locale) = normalize_locale(&String::from_utf8_lossy(&output.stdout)) {
+            return locale;
+        }
+    }
+    "en-US".to_string()
+}
+
+/// Append [`session_context_block`] for the current local time to `instructions`.
+/// The caller's prompt stays intact as a prefix; nothing is replaced.
+pub fn instructions_with_session_context(instructions: &str) -> String {
+    let now = chrono::Local::now();
+    let block = session_context_block(now, &local_timezone_name(&now), &user_locale());
+    let base = instructions.trim_end();
+    if base.is_empty() {
+        block
+    } else {
+        format!("{base}\n\n{block}")
+    }
+}
+
 pub fn session_start_message(instructions: &str, memories: Vec<String>) -> Value {
     json!({
         "type": "session.start",
@@ -1588,7 +1702,10 @@ impl Amphion {
                     return AmphionRunOutcome::PipelineFallback;
                 }
             };
-            let session_start = session_start_message(&cfg.system_prompt, memories);
+            let session_start = session_start_message(
+                &instructions_with_session_context(&cfg.system_prompt),
+                memories,
+            );
             match Self::run_once(
                 &ws_url,
                 session_start,
@@ -1970,6 +2087,57 @@ mod tests {
         assert_eq!(tool["role"], "tool");
         assert!(tool["text"].as_str().unwrap().starts_with("result done\n"));
         assert_eq!(session_end_message(), json!({"type":"session.end"}));
+    }
+
+    #[test]
+    fn session_context_block_formatting_injected_clock() {
+        use chrono::TimeZone;
+        // 2026-12-09 was a Wednesday. Naive local time keeps the test
+        // independent of the host timezone; the name/locale are injected.
+        let naive = chrono::NaiveDateTime::parse_from_str("2026-12-09T14:32:05", "%Y-%m-%dT%H:%M:%S")
+            .unwrap();
+        let now = chrono::Local
+            .from_local_datetime(&naive)
+            .single()
+            .expect("unambiguous local time");
+        let block = session_context_block(now, "Europe/London", "en-GB");
+        assert!(block.contains("Wednesday, December 9, 2026"), "{block}");
+        assert!(block.contains("14:32:05"), "{block}");
+        assert!(block.contains("Europe/London"), "{block}");
+        assert!(block.contains("en-GB"), "{block}");
+        assert!(block.contains("`delegate`"), "{block}");
+        assert!(block.contains("user's computer"), "{block}");
+    }
+
+    #[test]
+    fn session_context_appends_without_replacing_prompt() {
+        // `instructions_with_session_context` uses the live clock; only the
+        // append/preserve contract is clock-independent.
+        let combined = instructions_with_session_context("BASE PROMPT");
+        assert!(combined.starts_with("BASE PROMPT\n\nCurrent context"), "{combined}");
+        assert!(instructions_with_session_context("  ").starts_with("Current context"));
+    }
+
+    #[test]
+    fn tz_and_locale_resolution() {
+        let link = Path::new("/var/db/timezone/zoneinfo/Europe/Paris");
+        assert_eq!(
+            resolve_tz_name(Some("America/New_York"), Some(link), "UTC+01:00"),
+            "America/New_York"
+        );
+        assert_eq!(
+            resolve_tz_name(Some(":/usr/share/zoneinfo/Asia/Tokyo"), None, "UTC+09:00"),
+            "Asia/Tokyo"
+        );
+        assert_eq!(resolve_tz_name(None, Some(link), "UTC+01:00"), "Europe/Paris");
+        assert_eq!(
+            resolve_tz_name(Some("bogus tz!"), None, "UTC-05:00"),
+            "UTC-05:00"
+        );
+        assert_eq!(normalize_locale("en_US.UTF-8").as_deref(), Some("en-US"));
+        assert_eq!(normalize_locale("de_DE@euro").as_deref(), Some("de-DE"));
+        assert_eq!(normalize_locale(""), None);
+        assert_eq!(normalize_locale("x"), None);
     }
 
     #[test]

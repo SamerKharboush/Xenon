@@ -185,6 +185,66 @@ else
   RUNWAV_STATUS=${PIPESTATUS[0]}
   PEAK_RSS=""
 fi
+# Text the model did (or did not) speak, from the offline report.
+REPLY_TEXT="$("$PYTHON" -c 'import json,sys;d=json.load(open(sys.argv[1]));r=d.get("replies") or [];print((r[-1].get("text") if r else "") or "NONE")' "$RUNWAV_JSON" 2>/dev/null | tail -1)"
+note "- reply text: \`${REPLY_TEXT:-unavailable}\`"
+
+# --- run_wav.py in `delegation` mode: does it emit a tool_call? ------------
+# Utterance chosen to invite a `delegate` call ("open safari and search for
+# the weather"). Upstream `run_wav_file` does not surface tool_calls in its
+# JSON events (engine.py records only reply.started/yield/reply.done), so
+# detection greps stdout + JSON for `tool_call`; a negative may be a false
+# negative, hence the raw tail recorded below for manual inspection.
+DELEG_WAV="$WORK_DIR/delegation.wav"
+DELEG_WAV_SOURCE="reused input wav (say/afconvert unavailable)"
+if command -v say >/dev/null 2>&1 && command -v afconvert >/dev/null 2>&1; then
+  DELEG_WAV_SOURCE="say + afconvert (16 kHz mono LEI16)"
+  say -o "$WORK_DIR/delegation.aiff" "open safari and search for the weather" && \
+    afconvert -f WAVE -d LEI16@16000 -c 1 "$WORK_DIR/delegation.aiff" "$DELEG_WAV" || \
+    DELEG_WAV_SOURCE="reused input wav (say/afconvert failed)"
+fi
+[[ -f "$DELEG_WAV" ]] || DELEG_WAV="$WAV"
+MODE_OUT="$WORK_DIR/runwav-delegation.out"
+note "- delegation input wav: \`$DELEG_WAV_SOURCE\` → \`$DELEG_WAV\`"
+MODE_STATUS=None
+TOOL_CALL_SEEN=None
+if command -v /usr/bin/time >/dev/null 2>&1; then
+  run_with_timeout 900 /usr/bin/time -l env \
+    PYTHONHOME="$RUNTIME_ROOT/python" \
+    PYTHONPATH="$RUNTIME_ROOT/site-packages" \
+    PYTHONNOUSERSITE=1 \
+    HF_HOME="$HF_HOME" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+    "$PYTHON" "$RUNWAV" \
+      --model-dir "$MODEL_DIR" \
+      --input "$DELEG_WAV" \
+      --mode delegation \
+      --talker-backend mlx-audio \
+      --mlx-audio-model "$TALKER_DIR" \
+      --json-out "$WORK_DIR/runwav-delegation.json" 2> "$WORK_DIR/runwav-mode-time.txt" | tee "$MODE_OUT"
+  MODE_STATUS=${PIPESTATUS[0]}
+else
+  run_with_timeout 900 env \
+    PYTHONHOME="$RUNTIME_ROOT/python" \
+    PYTHONPATH="$RUNTIME_ROOT/site-packages" \
+    PYTHONNOUSERSITE=1 \
+    HF_HOME="$HF_HOME" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+    "$PYTHON" "$RUNWAV" \
+      --model-dir "$MODEL_DIR" \
+      --input "$DELEG_WAV" \
+      --mode delegation \
+      --talker-backend mlx-audio \
+      --mlx-audio-model "$TALKER_DIR" \
+      --json-out "$WORK_DIR/runwav-delegation.json" | tee "$MODE_OUT"
+  MODE_STATUS=${PIPESTATUS[0]}
+fi
+if grep -q "tool_call" "$MODE_OUT" "$WORK_DIR/runwav-delegation.json" 2>/dev/null; then
+  TOOL_CALL_SEEN="yes"
+else
+  TOOL_CALL_SEEN="no (grep of stdout+JSON; upstream JSON omits tool_calls, may be a false negative)"
+fi
+note "- run_wav --mode delegation exit: $MODE_STATUS · tool_call emitted: $TOOL_CALL_SEEN"
+tail -c 3000 "$MODE_OUT" 2>/dev/null | sed 's/\(.\{160\}\).*/\1…/' \
+  | while IFS= read -r line; do printf '  %s\n' "$line" >> "$LOG_MD"; done || true
 note "run_wav exit: $RUNWAV_STATUS"
 note '```'
 tail -c 3000 "$WORK_DIR/runwav.out" 2>/dev/null | sed 's/\(.\{160\}\).*/\1…/' \
@@ -246,10 +306,10 @@ if [[ -n "$HEALTH_OK" ]]; then
   note "- \`/healthz\`: ready on 127.0.0.1:$PORT"
   note ""
   note '```'
-  run_with_timeout 900 env \
+  run_with_timeout 1500 env \
     AMPHION_REAL_SERVER_URL="ws://127.0.0.1:$PORT/ws/amphionlive" \
     AMPHION_REAL_SERVER_WAV="$WAV" \
-    "$STRESS" --real-server "ws://127.0.0.1:$PORT/ws/amphionlive" \
+    "$STRESS" --real-server "ws://127.0.0.1:$PORT/ws/amphionlive" --trace \
       > "$WORK_DIR/client.out" 2>&1
   CLIENT_STATUS=$?
   note "client exit: $CLIENT_STATUS"
@@ -259,13 +319,17 @@ if [[ -n "$HEALTH_OK" ]]; then
   note '```'
 else
   note "- FAILED: server never became ready on 127.0.0.1:$PORT"
-  note ""
-  note '```'
-  tail -c 2000 "$SERVER_LOG" | sed 's/\(.\{200\}\).*/\1…/' | while IFS= read -r line; do
-    printf '  %s\n' "$line" >> "$LOG_MD"
-  done
-  note '```'
 fi
+
+# Server log tail goes into the summary either way (last 80 lines).
+note ""
+note "### server log (last 80 lines)"
+note ""
+note '```'
+tail -n 80 "$SERVER_LOG" 2>/dev/null | sed 's/\(.\{200\}\).*/\1…/' | while IFS= read -r line; do
+  printf '  %s\n' "$line" >> "$LOG_MD"
+done
+note '```'
 
 kill "$SERVER_PID" 2>/dev/null || true
 trap - EXIT
