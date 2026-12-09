@@ -21,15 +21,23 @@ URL + sha256 env `PYTHON_BUILD_STANDALONE_URL` /
 `PYTHON_BUILD_STANDALONE_ARCHIVE`; `AMPHIONLIVE_REPO_DIR`, `AMPHIONLIVE_REPO_URL`,
 `AMPHIONLIVE_REV=7899b258321d95526f1df1a522b6e7b46c6a081d`. Relocatable CPython
 3.12; `UV_MACOS_VERSION=14`; generated `scripts/amphion-runtime/requirements.in`
-→ `requirements.lock`; `uv pip compile --generate-hashes`; `uv pip install
---require-hashes`; `pip check`; `mx.default_device`; `mlx`, `mlx-lm`,
-`mlx-audio`, `mac/run_wav.py`; packed + relocated clean-env checks; `shellcheck`
+→ `requirements.lock` (main set) plus `requirements-mlx-audio.lock`
+(`mlx-audio==0.6.10`, installed `--no-deps`); `uv pip compile
+--generate-hashes`; `uv pip install --require-hashes`; scoped `pip check`
+(mlx-audio's uninstalled declared deps filtered); `mx.default_device`;
+`mlx`, `mlx-lm`, `mlx-audio` incl. the Qwen3-TTS model class,
+`mac/run_wav.py`; packed + relocated clean-env checks; pack unpacked +
+tarball sizes printed to the job summary; `shellcheck`
 (installed with `brew install shellcheck` in CI; skipped with a notice if brew
 fails — never failing the build); `bash -n`; license gate
 `scripts/amphion-runtime/licence-gate.py`, which fails the job on GPL/AGPL (any
 version) in any installed distribution's `License` / `License-Expression` /
 classifiers and accepts LGPL only for distributions listed in
-`scripts/amphion-runtime/licence-allow.txt` (empty by default), printing the
+`scripts/amphion-runtime/licence-allow.txt` (empty by default), applies
+reviewed unknown-metadata overrides from
+`scripts/amphion-runtime/licence-overrides.txt` (numpy/scipy BSD-3-Clause,
+verified from the wheels' LICENSE files; overrides never apply to
+GPL/LGPL metadata), printing the
 full licence table to the job summary; license preservation (`LICENSE*`,
 `NOTICE*`, `LICENCE*`, `LICENSES/`, `.dist-info/RECORD`, `.dist-info/LICENSE*`,
 `.dist-info/NOTICE*`).

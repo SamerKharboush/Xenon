@@ -4,11 +4,15 @@
 Scans every installed distribution's `.dist-info/METADATA` and fails the
 build on GPL / AGPL (any version). LGPL is accepted only when an explicit
 allow-list file names that distribution. Unknown / unparsable licences are
-reported and fail too, so nothing ships unreviewed.
+reported and fail too, so nothing ships unreviewed — unless a reviewed
+override map (`licence-overrides.txt`, dist -> SPDX verified from the
+wheel's own LICENSE file) names that distribution. Overrides apply only to
+"unknown" metadata; they can never whitewash a GPL/LGPL licence.
 
 Usage:
   python3 scripts/amphion-runtime/licence-gate.py <site-packages-dir> \
       [--allow scripts/amphion-runtime/licence-allow.txt] \
+      [--overrides scripts/amphion-runtime/licence-overrides.txt] \
       [--out amphion-licences.md]
 
 Exit code 0 = gate passed (a table is printed either way).
@@ -17,6 +21,7 @@ Exit code 0 = gate passed (a table is printed either way).
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -87,6 +92,10 @@ def normalize(text: str) -> str:
     return " ".join(text.strip().lower().replace("_", "-").split())
 
 
+def canonical_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip().lower())
+
+
 def family(expression: str) -> str:
     text = normalize(expression)
     if "lesser" in text or "lgpl" in text:
@@ -148,6 +157,12 @@ def main() -> int:
         default=Path(__file__).with_name("licence-allow.txt"),
         help="explicit LGPL allow-list (one distribution name per line)",
     )
+    parser.add_argument(
+        "--overrides",
+        type=Path,
+        default=Path(__file__).with_name("licence-overrides.txt"),
+        help="reviewed dist -> SPDX overrides for unknown metadata licences",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -163,6 +178,16 @@ def main() -> int:
             if line:
                 allow_entries.add(normalize(line))
 
+    overrides: dict[str, str] = {}
+    if args.overrides.is_file():
+        for raw in args.overrides.read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                overrides[canonical_name(parts[0])] = parts[1]
+
     rows: list[tuple[str, str, str]] = []
     for dist in sorted(site.glob("*.dist-info")):
         name = dist.name.split("-")[0]
@@ -172,7 +197,13 @@ def main() -> int:
             continue
         expression, classifiers = metadata_fields(metadata)
         resolved = resolve_expression(expression, classifiers)
-        rows.append((name, resolved or "unknown", family(resolved)))
+        kind = family(resolved)
+        if kind == "unknown" and canonical_name(name) in overrides:
+            resolved = overrides[canonical_name(name)]
+            kind = family(resolved)
+            rows.append((name, f"{resolved} (override)", kind))
+            continue
+        rows.append((name, resolved or "unknown", kind))
 
     blocked = [row for row in rows if row[2] in {"gpl", "agpl"}]
     lgpl = [row for row in rows if row[2] == "lgpl"]

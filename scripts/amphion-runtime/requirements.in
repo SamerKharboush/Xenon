@@ -1,12 +1,39 @@
-mlx
-mlx-lm
-mlx-audio
+# Minimal explicit set for `amphionlive_mlx.server --talker-backend mlx-audio`
+# (Qwen3-TTS), derived from the pinned upstream sources @7899b258 and the
+# mlx-audio Qwen3-TTS model code. Regenerate the lock with:
+#   uv pip compile scripts/amphion-runtime/requirements.in --generate-hashes \
+#     --python-version 3.12 --universal \
+#     --output-file scripts/amphion-runtime/requirements.lock
+# (--universal because uv's aarch64-apple-darwin target defaults to
+# macosx_13_0 wheel tags, which current mlx wheels no longer ship; the
+# universal lock contains the aarch64-apple-darwin cp312 hashes.)
+# mlx-audio itself is pinned separately in requirements-mlx-audio.in and
+# installed --no-deps from requirements-mlx-audio.lock (its declared deps are
+# mostly for other backends/extras this pack never imports).
+# The mlx/mlx-lm/transformers floors matter: unfloored resolution backtracks
+# to transformers 5.0.0rc1 + mlx 0.29.3 (observed 2026-12-09).
+#
+# Import closure (server + mlx-audio Qwen3-TTS path):
+#   engine.py     mlx.core, numpy, soundfile
+#   perception.py mlx.core/mlx.nn, numpy (librosa import is optional, with a
+#                 pure-NumPy fallback -- librosa deliberately NOT included)
+#   thinker.py    mlx_lm (+ mlx_lm.models.cache), numpy
+#   talker.py     mlx, numpy, scipy.signal.resample_poly, transformers
+#                 (AddedToken/AutoTokenizer); number-words is a local
+#                 implementation, no num2words needed
+#   server.py     fastapi, uvicorn, starlette (via fastapi), websockets
+#                 (uvicorn's websocket protocol implementation)
+#   mlx-audio     mlx, numpy, tqdm (qwen3_tts.py top-level), huggingface_hub,
+#                 transformers (lazy AutoTokenizer in post_load_hook)
+mlx>=0.32.2
+mlx-lm>=0.32.2
 numpy
 scipy
 safetensors
 soundfile
-transformers
+transformers>=5.7.0
 huggingface_hub
 fastapi
 uvicorn
 websockets
+tqdm

@@ -1,0 +1,11 @@
+# mlx-audio is installed --no-deps from this lock. The pinned version must
+# provide the Qwen3-TTS model (model_type=qwen3_tts) including the streaming
+# decoder API (reset_streaming_state/streaming_step) that
+# amphionlive_mlx.talker.MlxAudioTalkerBackend drives; 0.2.7 (previous lock)
+# has no qwen3_tts model at all. All runtime deps the Qwen3-TTS import path
+# needs are listed explicitly in requirements.in.
+# Regenerate with:
+#   uv pip compile scripts/amphion-runtime/requirements-mlx-audio.in \
+#     --generate-hashes --no-deps --python-version 3.12 --universal \
+#     --output-file scripts/amphion-runtime/requirements-mlx-audio.lock
+mlx-audio==0.6.10

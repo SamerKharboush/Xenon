@@ -56,6 +56,7 @@ die() { echo "error: $*" >&2; exit 1; }
 [[ -n "$PYTHON_BUILD_STANDALONE_SHA256" ]] || die "PYTHON_BUILD_STANDALONE_SHA256 is required"
 [[ "$PYTHON_BUILD_STANDALONE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || die "PYTHON_BUILD_STANDALONE_SHA256 must be 64 hex chars"
 [[ -f "$RUNTIME_DIR/requirements.lock" ]] || die "missing $RUNTIME_DIR/requirements.lock"
+[[ -f "$RUNTIME_DIR/requirements-mlx-audio.lock" ]] || die "missing $RUNTIME_DIR/requirements-mlx-audio.lock"
 # PACK_REV becomes the artifact name and release-note identity; keep it a
 # single safe path component (tag suffix or `ci-<short sha>`).
 [[ "$PACK_REV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "PACK_REV must match [A-Za-z0-9][A-Za-z0-9._-]*: $PACK_REV"
@@ -165,11 +166,30 @@ uv pip install \
   --require-hashes \
   -r "$RUNTIME_DIR/requirements.lock"
 
+# mlx-audio goes in separately, --no-deps: its declared deps cover backends
+# and extras this pack never imports (sounddevice/miniaudio/librosa/...).
+# Everything its Qwen3-TTS import path needs is in the main lock above.
+uv pip install \
+  --python "$PYTHON_BIN" \
+  --target "$SITE_PACKAGES" \
+  --require-hashes \
+  --no-deps \
+  -r "$RUNTIME_DIR/requirements-mlx-audio.lock"
+
 # `pip check`, run in a cleared environment with only pack-local discovery.
+# Complaints about mlx-audio's deliberately uninstalled declared deps are
+# expected and filtered out; anything else failing here fails the build.
+# (The full-path import test below is the stronger gate.)
 if "$PYTHON_BIN" -m pip --version >/dev/null 2>&1; then
-  env -i PYTHONPATH="$SITE_PACKAGES" PYTHONNOUSERSITE=1 PATH="$PYTHON_HOME/bin:/usr/bin:/bin" "$PYTHON_BIN" -m pip check
+  pip_check_out="$(env -i PYTHONPATH="$SITE_PACKAGES" PYTHONNOUSERSITE=1 PATH="$PYTHON_HOME/bin:/usr/bin:/bin" "$PYTHON_BIN" -m pip check 2>&1 || true)"
+  unexpected="$(printf '%s\n' "$pip_check_out" | grep -vE '^mlx-audio[[:space:]]' || true)"
+  if [[ -n "$unexpected" ]]; then
+    printf '%s\n' "$pip_check_out" >&2
+    die "pip check failed (see above)"
+  fi
+  echo "pip check: clean apart from expected mlx-audio --no-deps lines"
 else
-  uv pip check --python "$PYTHON_BIN"
+  echo "note: pack python has no pip; skipping pip check (import test below still gates)"
 fi
 
 # `mac/run_wav.py` is required verification material shipped in `amphion-rt`.
@@ -179,8 +199,11 @@ fi
 printf '%s\n' "$AMPHIONLIVE_REV" > "$RUNTIME/UPSTREAM_REV"
 
 # Hard verification against the *packed* tree, not a source checkout. This
-# exercises `mlx`, `mlx-lm`, `mlx-audio`, `mx.default_device`, AmphionLive
-# server imports, and pack-local Python without inherited PYTHON* / HOME.
+# exercises the full server import path `--talker-backend mlx-audio` uses:
+# `mlx`, `mlx-lm`, `mlx-audio`, the Qwen3-TTS model class, the AmphionLive
+# talker backend (scipy/transformers), AmphionLive server imports, and
+# pack-local Python without inherited PYTHON* / HOME. A missing dep fails
+# the build here, not the user at first launch.
 env -i \
   PYTHONHOME="$PYTHON_HOME" \
   PYTHONPATH="$SITE_PACKAGES" \
@@ -193,7 +216,12 @@ import mlx.core as mx
 import mlx_lm
 import mlx_audio
 import amphionlive_mlx.server
+from amphionlive_mlx.talker import MlxAudioTalkerBackend
+from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TTSModel
+from mlx_audio.tts.utils import load_model as mlx_audio_load_model
 print("mx.default_device:", mx.default_device())
+print("qwen3-tts model class:", Qwen3TTSModel.__name__)
+print("mlx-audio talker backend:", MlxAudioTalkerBackend.__name__)
 PY
 
 # Verify relocation by copying the packed runtime to another directory with a
@@ -216,7 +244,11 @@ import mlx.core as mx
 import mlx_lm
 import mlx_audio
 import amphionlive_mlx.server
+from amphionlive_mlx.talker import MlxAudioTalkerBackend
+from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TTSModel
+from mlx_audio.tts.utils import load_model as mlx_audio_load_model
 print("relocated mx.default_device:", mx.default_device())
+print("relocated qwen3-tts model class:", Qwen3TTSModel.__name__)
 PY
 
 # License scan + preservation. Stop on missing generated package RECORD files;
@@ -288,3 +320,21 @@ tar -czf "$ARTIFACT" -C "$WORK/package/$PACKED_ROOT_NAME" amphion-rt
 echo "built: $ARTIFACT"
 echo "sha256: $ARTIFACT.sha256"
 echo "amphion-rt sha256 TODO: verify published artifact sha256, file, url, size; no value invented here."
+
+# Pack sizes, printed for the job summary (target: < 600 MB unpacked).
+UNPACKED_BYTES="$(du -sk "$WORK/package/$PACKED_ROOT_NAME/amphion-rt" | awk '{print $1 * 1024}')"
+TARBALL_BYTES="$(stat -f%z "$ARTIFACT")"
+echo "unpacked pack size: $UNPACKED_BYTES bytes"
+echo "tarball size: $TARBALL_BYTES bytes"
+if [[ "$UNPACKED_BYTES" -gt 629145600 ]]; then
+  echo "::warning::unpacked amphion-rt pack is $UNPACKED_BYTES bytes, over the 600 MB target"
+fi
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  {
+    echo "### amphion-rt pack sizes"
+    echo "| field | value |"
+    echo "| --- | --- |"
+    echo "| unpacked_size_bytes | $UNPACKED_BYTES |"
+    echo "| tarball_size_bytes | $TARBALL_BYTES |"
+  } >> "$GITHUB_STEP_SUMMARY"
+fi

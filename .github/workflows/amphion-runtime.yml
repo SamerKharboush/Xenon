@@ -91,6 +91,7 @@ jobs:
           test -n "$site"
           python3 scripts/amphion-runtime/licence-gate.py "$site" \
             --allow scripts/amphion-runtime/licence-allow.txt \
+            --overrides scripts/amphion-runtime/licence-overrides.txt \
             --out "${RUNNER_TEMP}/amphion-licences.md" \
             | tee "${RUNNER_TEMP}/amphion-licences-table.md"
           cat "${RUNNER_TEMP}/amphion-licences.md" >> "$GITHUB_STEP_SUMMARY"
@@ -107,6 +108,7 @@ jobs:
           (cd dist && shasum -a 256 -c "$(basename "$artifact.sha256")")
           sha="$(shasum -a 256 "$artifact" | awk '{print $1}')"
           size="$(stat -f%z "$artifact")"
+          unpacked="$(tar -tzvf "$artifact" | awk '{s += $3} END {print s}')"
           {
             echo "### amphion-rt artifact"
             echo "| field | value |"
@@ -117,7 +119,11 @@ jobs:
             echo "| file | $(basename "$artifact") |"
             echo "| sha256 | $sha |"
             echo "| size | $size bytes |"
+            echo "| unpacked_size | $unpacked bytes (target < 600 MB) |"
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$unpacked" -gt 629145600 ]; then
+            echo "::warning::unpacked amphion-rt pack $unpacked bytes exceeds 600 MB target"
+          fi
           echo "PACK_REV=${PACK_REV}" > "${RUNNER_TEMP}/amphion-pack-rev"
           echo "sha256=$sha size=$size bytes"
       - uses: actions/upload-artifact@v4
