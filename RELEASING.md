@@ -1,5 +1,48 @@
 # Releasing Xenon
 
+## Optional AmphionLive runtime pack (`amphion-rt`)
+
+Pipeline voice remains default; AmphionLive is optional Apple Silicon
+(`arm64`, macOS 14+, 16 GB minimum; sizes `1.7b`, `4b`, `9b`; `1.7b` 16–23 GB,
+`4b` 24–35 GB, `9b` 36+ GB; `9b` warns under 32 GB; `AmphionLive needs an
+Apple Silicon Mac` on unsupported systems). Keep model `amphion-1.7b`,
+`amphion-4b`, `amphion-9b`, `amphion-talker-qwen3tts`, `frontend_contract.json`,
+`amphionlive.json`, `frontend_contract_sha256`, per-file sha256 + size + URL
+verified. No invented sha256 / URL / size. Keep `schema=2`, `serial=4`; do not
+alter pinned `amphion-*`. `amphion-rt` in repo is placeholder only:
+`file=""`, `url=""`, `sha256=64 zeros`, `size=0`, `files=[]`, `_comment`
+`TODO(FINAL REPORT): placeholder sha256 (64 zeros); real runtime-pack artifact,
+sha256, file, url, size not yet published. No invented hashes.`; cannot install.
+
+Build real `amphion-rt` on `macos-14` arm64 with
+`scripts/build-amphion-runtime.sh`. Required pinned `python-build-standalone`
+URL + sha256 env `PYTHON_BUILD_STANDALONE_URL` /
+`PYTHON_BUILD_STANDALONE_SHA256`; optional `PYTHON_BUILD_STANDALONE_RELEASE`,
+`PYTHON_BUILD_STANDALONE_ARCHIVE`; `AMPHIONLIVE_REPO_DIR`, `AMPHIONLIVE_REPO_URL`,
+`AMPHIONLIVE_REV=7899b258321d95526f1df1a522b6e7b46c6a081d`. Relocatable CPython
+3.12; `UV_MACOS_VERSION=14`; generated `scripts/amphion-runtime/requirements.in`
+→ `requirements.lock`; `uv pip compile --generate-hashes`; `uv pip install
+--require-hashes`; `pip check`; `mx.default_device`; `mlx`, `mlx-lm`,
+`mlx-audio`, `mac/run_wav.py`; packed + relocated clean-env checks; `shellcheck`;
+`bash -n`; license scan (`LICENSE*`, `NOTICE*`, `LICENCE*`, `LICENSES/`,
+`.dist-info/RECORD`, `.dist-info/LICENSE*`, `.dist-info/NOTICE*`); shellcheck.
+`.github/workflows/amphion-runtime.yml` repeats + uploads
+`xenon-amphion-rt-<rev>-arm64.tar.gz` + `.sha256`; artifact directory
+`amphion-rt-<rev>`. Runtime pack `amphion-rt/python`, `site-packages`, `mac`,
+`LICENSES`.
+
+Publish only after sha256 + size + file + URL verified. Fill `amphion-rt`
+`file`, `url`, `sha256`, `size`, per-file sha256 if applicable, remove `_comment`
+TODO; verify `amphion-rt` sha256 TODO. Keep `frontend_contract_sha256` linkage
+and `mac/run_wav.py`. Real Apple Silicon smoke `amphion_live_real_pack_smoke`
+`#[ignore]`, `cargo test amphion_live_real_pack_smoke -- --ignored`; verify
+`session.ready`, `output_sample_rate`, `frame_ms`, `frontend_contract`,
+`mx.default_device`, `mlx`, `mlx-lm`, `mlx-audio`, real output, latency/RSS;
+`docs/stress-report.md`, `docs/adr/0013-amphionlive-runtime-pack.md`,
+`THIRD_PARTY_NOTICES.md`. No claims without output. No Python in app/tests;
+optional pack-local Python only. No commits/pushes from automated tasks unless
+explicitly requested. See ADR-0013 + `FINAL REPORT`.
+
 Xenon ships as a universal (Intel + Apple Silicon) `.dmg`, built by GitHub
 Actions and published to [GitHub Releases](https://github.com/SamerKharboush/Xenon/releases).
 The build is signed with a **stable self-signed identity** when the signing

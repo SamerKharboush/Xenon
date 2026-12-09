@@ -1,0 +1,110 @@
+name: Amphion runtime pack
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "amphion-rt-*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    env:
+      UV_MACOS_VERSION: "14"
+      AMPHIONLIVE_REPO_URL: "https://github.com/AmphionTeam/AmphionLive.git"
+      AMPHIONLIVE_REV: "7899b258321d95526f1df1a522b6e7b46c6a081d"
+      AMPHIONLIVE_REPO_DIR: "${{ github.workspace }}/.amphion-upstream"
+      PYTHON_BUILD_STANDALONE_URL: "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only.tar.gz"
+      PYTHON_BUILD_STANDALONE_SHA256: "2489be68bae32f9537f3eea1942f975db9dde5d7b75da35e94adca97657e3c90"
+      OUT_DIR: "${{ github.workspace }}/dist"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: AmphionTeam/AmphionLive
+          ref: "7899b258321d95526f1df1a522b6e7b46c6a081d"
+          path: .amphion-upstream
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+      - name: Verify shell syntax
+        shell: bash
+        run: |
+          bash -n scripts/build-amphion-runtime.sh
+          bash -n scripts/stress/amphion-stress.sh
+      - name: Shellcheck
+        shell: bash
+        run: shellcheck scripts/build-amphion-runtime.sh scripts/stress/amphion-stress.sh
+      - name: Verify requirements.lock freshness (`uv pip compile --generate-hashes`)
+        shell: bash
+        run: |
+          tmp="${RUNNER_TEMP}/amphion-requirements.lock"
+          expected="${RUNNER_TEMP}/expected.lock"
+          actual="${RUNNER_TEMP}/actual.lock"
+          UV_MACOS_VERSION=14 uv pip compile \
+            scripts/amphion-runtime/requirements.in \
+            --generate-hashes \
+            --python-version 3.12 \
+            --python-platform aarch64-apple-darwin \
+            --output-file "$tmp" -q
+          tail -n +3 "$tmp" > "$actual"
+          tail -n +3 scripts/amphion-runtime/requirements.lock > "$expected"
+          diff -u "$expected" "$actual"
+      - name: Build + verify `amphion-rt` (`pip check`, `mx.default_device`, `mac/run_wav.py`, relocation, licenses)
+        shell: bash
+        run: scripts/build-amphion-runtime.sh
+      - name: Stress gates
+        shell: bash
+        run: scripts/stress/amphion-stress.sh --quick
+      - name: Sha256 artifact
+        shell: bash
+        run: |
+          artifact="dist/xenon-amphion-rt-${AMPHIONLIVE_REV}-arm64.tar.gz"
+          test -f "$artifact"
+          test -f "$artifact.sha256"
+          (cd dist && shasum -a 256 -c "$(basename "$artifact.sha256")")
+          sha="$(shasum -a 256 "$artifact" | awk '{print $1}')"
+          size="$(stat -f%z "$artifact")"
+          {
+            echo "amphion-rt artifact: $artifact"
+            echo "sha256: $sha"
+            echo "size: $size"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "sha256=$sha size=$size bytes"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amphion-rt-${{ env.AMPHIONLIVE_REV }}
+          path: |
+            dist/xenon-amphion-rt-*-arm64.tar.gz
+            dist/xenon-amphion-rt-*-arm64.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/amphion-rt-')
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      AMPHIONLIVE_REV: "7899b258321d95526f1df1a522b6e7b46c6a081d"
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: amphion-rt-${{ env.AMPHIONLIVE_REV }}
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="amphion-rt-${AMPHIONLIVE_REV}"
+          FILES=$(find dist -type f \( -name '*.tar.gz' -o -name '*.sha256' \))
+          gh release create "$TAG" $FILES \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "amphion-rt $TAG" \
+            --notes "Xenon AmphionLive runtime pack (arm64): xenon-amphion-rt-${AMPHIONLIVE_REV}-arm64.tar.gz plus .sha256 sidecar." \
+          || gh release upload "$TAG" $FILES \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber

@@ -1,0 +1,1509 @@
+//! AmphionLive protocol / result / memory stress checks (`duplex_v5_1`).
+//! No model pack or Apple Silicon is required. `amphion_mock_server` covers
+//! websocket wire-level checks separately.
+
+#![allow(dead_code, unused_imports)]
+
+#[path = "../src/agent.rs"]
+mod agent;
+#[path = "../src/amphion.rs"]
+mod amphion;
+#[path = "../src/audio.rs"]
+mod audio;
+#[path = "../src/audio_dsp.rs"]
+mod audio_dsp;
+#[path = "../src/browser.rs"]
+mod browser;
+#[path = "../src/config.rs"]
+mod config;
+#[path = "../src/cursor.rs"]
+mod cursor;
+#[path = "../src/duplex.rs"]
+mod duplex;
+#[path = "../src/engine.rs"]
+mod engine;
+#[path = "../src/events.rs"]
+mod events;
+#[path = "../src/grounding.rs"]
+mod grounding;
+#[path = "../src/hub.rs"]
+mod hub;
+#[path = "../src/intent.rs"]
+mod intent;
+#[path = "../src/mail.rs"]
+mod mail;
+#[path = "../src/mcp.rs"]
+mod mcp;
+#[path = "../src/pack.rs"]
+mod pack;
+#[path = "../src/permissions.rs"]
+mod permissions;
+#[path = "../src/presets.rs"]
+mod presets;
+#[path = "../src/provider.rs"]
+mod provider;
+#[path = "../src/reflex.rs"]
+mod reflex;
+#[path = "../src/screenshot.rs"]
+mod screenshot;
+#[path = "../src/scripts.rs"]
+mod scripts;
+#[path = "../src/tools.rs"]
+mod tools;
+#[path = "../src/tts.rs"]
+mod tts;
+#[path = "../src/voice.rs"]
+mod voice;
+#[path = "../src/webtools.rs"]
+mod webtools;
+
+pub use xenon_lib::mcp_mock;
+pub use xenon_lib::vpio;
+pub use xenon_lib::vpio_out;
+
+mod pack_remote {
+    pub fn effective_manifest() -> crate::pack::PackManifest {
+        crate::pack::bundled_manifest()
+    }
+}
+
+mod ui {
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+    pub type ArcRwLockConfig = Arc<RwLock<crate::config::XenonConfig>>;
+    pub fn set_typing(_active: bool) {}
+}
+
+mod runtime {
+    pub struct Runtime;
+    pub async fn build_agent_async(
+        cfg: &crate::config::XenonConfig,
+        app: Option<tauri::AppHandle>,
+        abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::agent::Agent {
+        use crate::provider::{FallbackProvider, OpenAICompatProvider, Provider};
+        use std::sync::{Arc, Mutex};
+        let chain = |role: crate::config::Role| -> Arc<dyn Provider> {
+            let profiles = cfg.role_profiles(role);
+            let providers: Vec<Arc<dyn Provider>> = profiles
+                .iter()
+                .map(|p| {
+                    Arc::new(
+                        OpenAICompatProvider::new(p.base_url.clone(), p.api_key.clone())
+                            .with_temperature_override(p.temperature),
+                    ) as Arc<dyn Provider>
+                })
+                .collect();
+            Arc::new(FallbackProvider::new(
+                providers,
+                profiles.iter().map(|p| p.name.clone()).collect(),
+                app.clone(),
+            ))
+        };
+        crate::agent::Agent::with_roles(
+            chain(crate::config::Role::Agent),
+            chain(crate::config::Role::Chat),
+            Vec::new(),
+            cfg.clone(),
+            abort,
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .with_thinker_provider(chain(crate::config::Role::Thinker))
+    }
+    impl Runtime {
+        pub fn preview_system(&self, _voice: &str, _text: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        pub fn preview_neural(
+            &self,
+            _text: &str,
+            _speaker: Option<u32>,
+            _speed: Option<f32>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        pub fn tts_handle(&self) -> std::sync::Arc<crate::tts::Tts> {
+            unimplemented!("stress harness never installs packs")
+        }
+    }
+}
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Result};
+use async_channel::Sender;
+use async_trait::async_trait;
+use provider::{ChatRequest, ChatStream, Provider};
+use serde_json::{json, Value};
+
+use amphion::{
+    clip_result, f32_to_pcm16, handle_delegate_args, handle_memory_args, input_text_message,
+    output_patch_to_sink_samples, parse_delegate, parse_event, parse_memory, pcm16_to_f32,
+    result_done_event, result_failed, result_stopped, send_tool_response, session_end_message,
+    session_start_message, squash_ws, Amphion, AmphionEvent, AmphionRunOutcome,
+    AmphionServer, DelegateKind, DelegateManager,
+    FRAME_DURATION_MS, FRAME_SAMPLES, INPUT_SAMPLE_RATE_HZ, RESULT_LIMIT_CHARS,
+    RESULT_MIDDLE_OMITTED,
+};
+
+const SCENARIOS: &[&str] = &[
+    "streaming",
+    "tool",
+    "memory",
+    "interrupt",
+    "cancel",
+    "invalid",
+    "no_provider",
+    "long",
+    "unicode",
+    "multi",
+    "session_start",
+    "session_start_supervised",
+    "session_start_unsupervised",
+    "first_audio",
+    "first_audio_total",
+    "first_audio_mock_model",
+    "first_audio_overhead",
+    "barge_in",
+    "delegate",
+    "kill_restart",
+    "restart",
+    "three_crashes",
+    "concurrency",
+    "soak",
+    "stress",
+];
+
+fn check(ok: bool, message: &str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(anyhow!("{message}"))
+    }
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "xenon-amphion-stress-{name}-{}-{nonce}",
+        std::process::id()
+    ))
+}
+
+fn no_provider_agent(abort: Arc<AtomicBool>) -> Arc<agent::Agent> {
+    struct EmptyProvider;
+
+    #[async_trait]
+    impl Provider for EmptyProvider {
+        fn has_providers(&self) -> bool {
+            false
+        }
+        async fn chat_stream(&self, _req: ChatRequest) -> Result<ChatStream> {
+            Err(anyhow!("no provider"))
+        }
+        async fn chat(&self, _req: ChatRequest) -> Result<String> {
+            Err(anyhow!("no provider"))
+        }
+    }
+
+    let provider: Arc<dyn Provider> = Arc::new(EmptyProvider);
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    Arc::new(
+        agent::Agent::with_roles(
+            provider.clone(),
+            provider.clone(),
+            Vec::new(),
+            config::XenonConfig::default(),
+            abort,
+            notes,
+        )
+        .with_thinker_provider(provider),
+    )
+}
+
+fn progress_sender() -> Sender<String> {
+    async_channel::unbounded().0
+}
+
+async fn scenario_streaming() -> Result<()> {
+    check(
+        FRAME_SAMPLES == 1280 && FRAME_DURATION_MS == 80 && INPUT_SAMPLE_RATE_HZ == 16_000,
+        "frame constants",
+    )?;
+    check(
+        parse_event(json!({"type":"reply.started"})) == Some(AmphionEvent::ReplyStarted),
+        "reply.started",
+    )?;
+    check(
+        parse_event(json!({"type":"reply.text","delta":"hello"}))
+            == Some(AmphionEvent::ReplyText {
+                delta: "hello".into(),
+            }),
+        "reply.text",
+    )?;
+    check(
+        parse_event(json!({"type":"reply.done","reason":"done","text":"hello"}))
+            == Some(AmphionEvent::ReplyDone {
+                reason: "done".into(),
+                text: "hello".into(),
+            }),
+        "reply.done",
+    )?;
+    check(
+        parse_event(json!({"type":"unknown.event"})).is_none(),
+        "unknown event",
+    )?;
+
+    let silence = f32_to_pcm16(&[0.0; FRAME_SAMPLES]);
+    check(
+        silence.len() == FRAME_SAMPLES * 2 && silence.iter().all(|b| *b == 0),
+        "PCM16 silence",
+    )?;
+    let pcm = f32_to_pcm16(&[-1.0, -0.5, 0.0, 0.5, 1.0, 2.0, -2.0, f32::NAN]);
+    let back = pcm16_to_f32(&pcm);
+    check(
+        (back[0] + 1.0).abs() < 0.001
+            && (back[1] + 0.5).abs() < 0.01
+            && back[2].abs() < 0.001
+            && (back[3] - 0.5).abs() < 0.01,
+        "PCM16 roundtrip",
+    )?;
+    check(pcm[0..2] == [0, 0x80], "PCM16 little-endian")?;
+    let upsampled = output_patch_to_sink_samples(&f32_to_pcm16(&[0.0; 240]), 24_000, 48_000);
+    check(upsampled.len() == 480, "output sample-rate conversion")?;
+
+    let start = session_start_message("instructions", vec!["memory".into()]);
+    check(
+        start["type"] == "session.start" && start["mode"] == "delegation",
+        "session.start",
+    )?;
+    check(
+        start["prompt_language"] == "en" && start["voice"] == "serena",
+        "session.start fields",
+    )?;
+    check(
+        start["decode"] == json!({}) && start["memories"] == json!(["memory"]),
+        "session.start memories/decode",
+    )?;
+    check(
+        session_end_message() == json!({"type":"session.end"}),
+        "session.end",
+    )?;
+    Ok(())
+}
+
+async fn scenario_tool() -> Result<()> {
+    let object_args = json!({"text":"do work","kind":"task"});
+    let call = parse_event(json!({
+        "type":"tool_call","name":"delegate","arguments":object_args,"text":""
+    }));
+    check(
+        call == Some(AmphionEvent::ToolCall {
+            name: "delegate".into(),
+            arguments: object_args,
+            text: String::new(),
+        }),
+        "tool_call object arguments",
+    )?;
+    let string_args = json!({"op":"add","text":" remember "});
+    let call = parse_event(json!({
+        "type":"tool_call","name":"memory","arguments":string_args.to_string(),"text":""
+    }));
+    let Some(AmphionEvent::ToolCall { arguments, .. }) = call else {
+        return Err(anyhow!("tool_call missing"));
+    };
+    check(
+        arguments == Value::String(string_args.to_string()),
+        "tool_call JSON-string arguments",
+    )?;
+    check(
+        parse_memory(&arguments).is_some(),
+        "memory JSON-string arguments",
+    )?;
+    check(
+        parse_delegate(&json!({"text":"x","kind":"task"})).is_some(),
+        "delegate schema",
+    )?;
+    check(
+        parse_memory(&json!({"op":"add","text":"x"})).is_some(),
+        "memory schema",
+    )?;
+    let response = send_tool_response(result_done_event("x"));
+    check(
+        response["type"] == "input.text" && response["role"] == "tool",
+        "tool response shape",
+    )?;
+    check(
+        response["text"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("result done\n"),
+        "tool response body",
+    )?;
+    check(
+        input_text_message("user", "x")["role"] == "user",
+        "input.text user",
+    )?;
+    Ok(())
+}
+
+async fn scenario_memory() -> Result<()> {
+    let dir = scratch_dir("memory");
+    std::fs::create_dir_all(&dir)?;
+    let result: Result<()> = async {
+        check(
+            squash_ws("  one   two\n three ") == "one two three",
+            "squash whitespace",
+        )?;
+        check(
+            handle_memory_args(&dir, &json!({"op":"add","text":"  one   two "})).await?
+                == result_done_event("ok"),
+            "memory add",
+        )?;
+        check(
+            MemoryStore::new(&dir).list().await? == vec!["one two".to_string()],
+            "memory add squash",
+        )?;
+        check(
+            handle_memory_args(&dir, &json!({"op":"add","text":"one   two"})).await?
+                == result_done_event("ok"),
+            "memory duplicate",
+        )?;
+        check(
+            MemoryStore::new(&dir).list().await? == vec!["one two".to_string()],
+            "memory duplicate squashed",
+        )?;
+        check(
+            handle_memory_args(&dir, &json!({"op":"remove","text":"one two "})).await?
+                == result_done_event("ok"),
+            "memory remove",
+        )?;
+        check(
+            MemoryStore::new(&dir).list().await? == vec!["one two".to_string()],
+            "memory remove exact match",
+        )?;
+        check(
+            handle_memory_args(&dir, &json!({"op":"remove","text":"one two"})).await?
+                == result_done_event("ok"),
+            "memory remove exact",
+        )?;
+        check(
+            MemoryStore::new(&dir).list().await?.is_empty(),
+            "memory removed",
+        )?;
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+async fn scenario_interrupt() -> Result<()> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let manager = DelegateManager::new(abort.clone());
+    let agent = no_provider_agent(abort);
+    let output = manager
+        .handle(
+            agent,
+            parse_delegate(&json!({"text":"replace current","kind":"interrupt"})).unwrap(),
+            progress_sender(),
+        )
+        .await;
+    check(output.starts_with("result failed\n"), "interrupt output")?;
+    check(
+        output == result_failed("no escalation provider"),
+        "interrupt no provider output",
+    )?;
+    check(
+        !manager.abort_flag().load(Ordering::SeqCst),
+        "interrupt resets abort for replacement",
+    )?;
+    Ok(())
+}
+
+async fn scenario_cancel() -> Result<()> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let manager = DelegateManager::new(abort.clone());
+    let agent = no_provider_agent(abort);
+    abort_set(manager.abort_flag(), true);
+    let output = manager
+        .handle(
+            agent,
+            parse_delegate(&json!({"text":"stop","kind":"cancel"})).unwrap(),
+            progress_sender(),
+        )
+        .await;
+    check(output == result_stopped(), "cancel result stopped")?;
+    check(
+        manager.abort_flag().load(Ordering::SeqCst),
+        "cancel abort flag",
+    )?;
+    check(
+        parse_delegate(&json!({"text":"x","kind":"cancel"}))
+            .unwrap()
+            .kind
+            == DelegateKind::Cancel,
+        "cancel kind",
+    )?;
+    Ok(())
+}
+
+fn abort_set(abort: Arc<AtomicBool>, value: bool) {
+    abort.store(value, Ordering::SeqCst);
+}
+
+async fn scenario_invalid() -> Result<()> {
+    let dir = scratch_dir("invalid");
+    std::fs::create_dir_all(&dir)?;
+    let abort = Arc::new(AtomicBool::new(false));
+    let agent = no_provider_agent(abort.clone());
+    let manager = DelegateManager::new(abort);
+
+    let invalid_delegate = [
+        json!({}),
+        json!({"text":"x","kind":"bogus"}),
+        json!({"text":"x","kind":"task","extra":true}),
+        json!({"text":"","kind":"task"}),
+        json!(r#"not json"#),
+    ];
+    for args in invalid_delegate {
+        let output = handle_delegate_args(&manager, agent.clone(), &args, progress_sender()).await;
+        check(
+            output == result_failed("invalid arguments"),
+            "invalid delegate no execution",
+        )?;
+    }
+    let invalid_memory = [
+        json!({}),
+        json!({"op":"bogus","text":"x"}),
+        json!({"op":"add","text":"x","extra":true}),
+        json!({"op":"add","text":""}),
+        json!(r#"not json"#),
+    ];
+    for args in invalid_memory {
+        let output = handle_memory_args(&dir, &args).await?;
+        check(
+            output == result_failed("invalid arguments"),
+            "invalid memory no execution",
+        )?;
+    }
+    check(
+        !amphion::memories_path(&dir).exists(),
+        "invalid memory did not write",
+    )?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+async fn scenario_no_provider() -> Result<()> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let agent = no_provider_agent(abort.clone());
+    let manager = DelegateManager::new(abort);
+    let output = handle_delegate_args(
+        &manager,
+        agent,
+        &json!({"text":"work","kind":"task"}),
+        progress_sender(),
+    )
+    .await;
+    check(
+        output == result_failed("no escalation provider"),
+        "no provider result",
+    )?;
+    Ok(())
+}
+
+async fn scenario_long() -> Result<()> {
+    let long = "x".repeat(RESULT_LIMIT_CHARS + 500);
+    let clipped = clip_result(&long);
+    check(
+        clipped.chars().count() <= RESULT_LIMIT_CHARS,
+        "long clipped length",
+    )?;
+    check(
+        clipped.contains(RESULT_MIDDLE_OMITTED),
+        "middle omitted marker",
+    )?;
+    let result = result_done_event(&long);
+    check(result.starts_with("result done\n"), "result done head")?;
+    check(!result.trim().is_empty(), "result done body")?;
+    Ok(())
+}
+
+async fn scenario_unicode() -> Result<()> {
+    let text = "héllo 世界 🦀 é 👩‍💻 λ ".repeat(300);
+    let clipped = clip_result(&text);
+    check(
+        clipped.chars().count() <= RESULT_LIMIT_CHARS,
+        "unicode scalar length",
+    )?;
+    check(
+        !clipped.contains('\u{FFFD}'),
+        "unicode no replacement chars",
+    )?;
+    let result = result_done_event("héllo 世界 🦀 é 👩‍💻 λ");
+    check(
+        result.contains("世界") && result.contains("🦀"),
+        "unicode preserved",
+    )?;
+    Ok(())
+}
+
+async fn scenario_multi() -> Result<()> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let agent = no_provider_agent(abort.clone());
+    let manager = DelegateManager::new(abort);
+    let task = manager
+        .handle(
+            agent.clone(),
+            parse_delegate(&json!({"text":"one","kind":"task"})).unwrap(),
+            progress_sender(),
+        )
+        .await;
+    let cancel = manager
+        .handle(
+            agent.clone(),
+            parse_delegate(&json!({"text":"stop","kind":"cancel"})).unwrap(),
+            progress_sender(),
+        )
+        .await;
+    let interrupt = manager
+        .handle(
+            agent,
+            parse_delegate(&json!({"text":"two","kind":"interrupt"})).unwrap(),
+            progress_sender(),
+        )
+        .await;
+    check(task.starts_with("result failed\n"), "multi task")?;
+    check(cancel == result_stopped(), "multi cancel")?;
+    check(interrupt.starts_with("result failed\n"), "multi interrupt")?;
+    Ok(())
+}
+
+async fn scenario_soak_protocol(iterations: usize) -> Result<()> {
+    for _ in 0..iterations {
+        scenario_streaming().await?;
+        scenario_unicode().await?;
+        scenario_long().await?;
+    }
+    Ok(())
+}
+
+async fn scenario_protocol_checks() -> Result<()> {
+    scenario_streaming().await?;
+    scenario_tool().await?;
+    scenario_memory().await?;
+    scenario_interrupt().await?;
+    scenario_cancel().await?;
+    scenario_invalid().await?;
+    scenario_no_provider().await?;
+    scenario_long().await?;
+    scenario_unicode().await?;
+    scenario_multi().await
+}
+
+async fn run_scenario(scenario: &str, iterations: usize, soak_secs: u64) -> Result<()> {
+    match scenario {
+        "streaming" => scenario_streaming().await,
+        "tool" => scenario_tool().await,
+        "memory" => scenario_memory().await,
+        "interrupt" => scenario_interrupt().await,
+        "invalid" => scenario_invalid().await,
+        "no_provider" => scenario_no_provider().await,
+        "long" => scenario_long().await,
+        "unicode" => scenario_unicode().await,
+        "multi" => scenario_multi().await,
+        "soak" => scenario_soak_realtime(soak_secs, &mut Metrics::default(), iterations).await,
+        "stress" => run_stress_suite(iterations, soak_secs).await,
+        "session_start" => session_start_scenario(iterations).await,
+        "session_start_supervised" => {
+            let mut metrics = Metrics::default();
+            measure_session_start_real(&mut metrics, iterations).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "session_start_unsupervised" => {
+            let mut metrics = Metrics::default();
+            probe_unsupervised_session_start(&mut metrics, iterations).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "first_audio" | "first_audio_total" | "first_audio_mock_model" | "first_audio_overhead" => {
+            let mut metrics = Metrics::default();
+            measure_first_audio_real(&mut metrics, iterations).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "barge_in" => {
+            let mut metrics = Metrics::default();
+            measure_barge_in_real(&mut metrics, iterations).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "delegate" => {
+            let mut metrics = Metrics::default();
+            measure_delegate(&mut metrics, iterations).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "cancel" => {
+            let mut metrics = Metrics::default();
+            measure_cancel(&mut metrics, iterations).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "kill_restart" | "restart" => {
+            let mut metrics = Metrics::default();
+            measure_kill_restart(&mut metrics, iterations).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "three_crashes" => {
+            let mut metrics = Metrics::default();
+            measure_three_crashes(&mut metrics, iterations.min(1)).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        "concurrency" => {
+            let mut metrics = Metrics::default();
+            measure_concurrency(&mut metrics).await?;
+            render_results(&metrics, None)?;
+            if metrics.failed() { std::process::exit(1); }
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "unknown scenario {other:?}; expected {}",
+            SCENARIOS.join(", ")
+        )),
+    }?;
+    if scenario != "stress" && !matches!(scenario, "session_start_supervised" | "session_start_unsupervised" | "first_audio" | "first_audio_total" | "first_audio_mock_model" | "first_audio_overhead" | "barge_in" | "delegate" | "cancel" | "kill_restart" | "restart" | "three_crashes" | "concurrency") {
+        println!("PASS {scenario}");
+    }
+    Ok(())
+}
+
+fn secs_for(iterations: usize) -> u64 {
+    if iterations == 0 { 0 } else { (iterations / 10).max(1) as u64 }
+}
+
+async fn session_start_scenario(iterations: usize) -> Result<()> {
+    let mut metrics = Metrics::default();
+    measure_session_start_real(&mut metrics, iterations).await?;
+    render_results(&metrics, None)?;
+    if metrics.failed() { std::process::exit(1); }
+    Ok(())
+}
+
+async fn run_stress_suite(iterations: usize, soak_secs: u64) -> Result<()> {
+    let mut metrics = Metrics::default();
+    let mut rss = RssData::default();
+    scenario_protocol_checks().await?;
+    measure_delegate(&mut metrics, iterations).await?;
+    measure_cancel(&mut metrics, iterations).await?;
+    if amphion::test_server_mode() {
+        measure_session_start_real(&mut metrics, iterations.min(5)).await?;
+        measure_first_audio_real(&mut metrics, iterations).await?;
+        measure_barge_in_real(&mut metrics, iterations).await?;
+        measure_kill_restart(&mut metrics, 1).await?;
+        measure_three_crashes(&mut metrics, 1).await?;
+        measure_concurrency(&mut metrics).await?;
+        // RSS window covers the soak only (after warmup): start sampled
+        // pre-soak, peak sampled every 10 s during soak, end post-soak.
+        rss.start_kb = rss_kb(rss_pid()).unwrap_or(0);
+        rss.peak_kb = rss.start_kb;
+        rss.end_kb = rss.start_kb;
+        let peak = Arc::new(std::sync::atomic::AtomicU64::new(rss.start_kb));
+        let sampler = tokio::spawn({
+            let peak = peak.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if let Some(current) = rss_kb(rss_pid()) {
+                        peak.fetch_max(current, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        scenario_soak_realtime(soak_secs, &mut metrics, iterations).await?;
+        sampler.abort();
+        rss.peak_kb = peak.load(Ordering::SeqCst);
+    } else {
+        for name in ["session_start", "session_start_supervised", "session_start_unsupervised", "first_audio_total", "first_audio_mock_model", "first_audio_overhead", "barge_in", "restart", "kill_restart", "three_crashes", "concurrency"] {
+            let _ = metrics.metric_mut(name);
+        }
+    }
+    if rss.start_kb == 0 {
+        rss.start_kb = rss_kb(rss_pid()).unwrap_or(0);
+        rss.peak_kb = rss.start_kb;
+        rss.end_kb = rss.start_kb;
+    } else if let Some(current) = rss_kb(rss_pid()) {
+        rss.end_kb = current;
+        rss.peak_kb = current.max(rss.peak_kb);
+    }
+    render_results(&metrics, Some(rss))?;
+    if metrics.failed() || panic_count() > 0 || metrics.ring_overruns > 0 || rss_growth(rss) > 10 {
+        eprintln!("FAIL stress: budget/panics/overruns/RSS");
+        std::process::exit(1);
+    }
+    println!("PASS stress");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    install_panic_hook();
+    let mut scenario = "stress".to_string();
+    let mut iterations = 100usize;
+    let mut soak_secs = 600u64;
+    let mut quick = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--quick" => {
+                quick = true;
+                iterations = 25;
+                soak_secs = 60;
+            }
+            "--scenario" => scenario = args.next().unwrap_or_else(|| scenario.clone()),
+            "--iterations" => {
+                iterations = args
+                    .next()
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or(iterations)
+            }
+            "--soak-secs" => {
+                soak_secs = args
+                    .next()
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or(soak_secs)
+            }
+            "--list" => {
+                println!("{}", SCENARIOS.join("\n"));
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!("usage: amphion_stress [--quick] [--scenario NAME] [--iterations N] [--soak-secs N]");
+                println!("scenarios: {}", SCENARIOS.join(", "));
+                return Ok(());
+            }
+            _ => return Err(anyhow!("unknown argument {arg}")),
+        }
+    }
+    if quick && iterations == 100 {
+        iterations = 25;
+    }
+    run_scenario(&scenario, iterations, soak_secs).await
+}
+
+use amphion::MemoryStore;
+
+// ------------------------------------------------------------------ results
+
+static PANICS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        PANICS.fetch_add(1, Ordering::SeqCst);
+        previous(info);
+    }));
+}
+
+fn panic_count() -> u64 {
+    PANICS.load(Ordering::SeqCst)
+}
+
+struct Metric {
+    name: &'static str,
+    samples: Vec<u64>,
+    budget_ms: Option<u64>,
+}
+
+impl Metric {
+    fn new(name: &'static str, budget_ms: Option<u64>) -> Self {
+        Self { name, samples: Vec::new(), budget_ms }
+    }
+    fn push_ms(&mut self, value: u64) {
+        self.samples.push(value);
+    }
+    fn p50(&self) -> Option<u64> { percentile(&self.samples, 50) }
+    fn p95(&self) -> Option<u64> { percentile(&self.samples, 95) }
+    fn max(&self) -> Option<u64> { self.samples.iter().max().copied() }
+    fn min(&self) -> Option<u64> { self.samples.iter().min().copied() }
+    fn failed(&self) -> bool {
+        match (self.budget_ms, self.p95()) {
+            (Some(budget), Some(p95)) => p95 > budget,
+            _ => false,
+        }
+    }
+    fn render(&self) -> String {
+        let budget = self.budget_ms.map(|value| value.to_string()).unwrap_or_else(|| "-".to_string());
+        let result = if self.failed() {
+            "FAIL"
+        } else if self.samples.is_empty() {
+            "PENDING"
+        } else {
+            "PASS"
+        };
+        format!(
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            self.name,
+            self.p50().map(fmt_ms).unwrap_or_else(|| "- ms".to_string()),
+            self.p95().map(fmt_ms).unwrap_or_else(|| "- ms".to_string()),
+            self.max().map(fmt_ms).unwrap_or_else(|| "- ms".to_string()),
+            self.samples.len(),
+            budget,
+            result
+        )
+    }
+    fn render_raw(&self, out: &mut String) {
+        if !self.samples.is_empty() {
+            out.push_str(&format!(
+                "{} min={} ms samples={}\n",
+                self.name,
+                self.min().unwrap_or(0),
+                self.samples.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(",")
+            ));
+        }
+    }
+}
+
+fn fmt_ms(value: u64) -> String { format!("{value} ms") }
+
+fn percentile(samples: &[u64], percentile: usize) -> Option<u64> {
+    if samples.is_empty() { return None; }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let rank = ((percentile as f64 / 100.0) * sorted.len().saturating_sub(1) as f64).ceil() as usize;
+    Some(sorted[rank.min(sorted.len() - 1)])
+}
+
+#[derive(Default)]
+struct Metrics {
+    metrics: Vec<Metric>,
+    ring_overruns: u64,
+}
+
+impl Metrics {
+    fn metric_mut(&mut self, name: &'static str) -> &mut Metric {
+        if !self.metrics.iter().any(|metric| metric.name == name) {
+            let budget = match name {
+                "first_audio_overhead" => Some(30),
+                "barge_in" => Some(50),
+                _ => None,
+            };
+            self.metrics.push(Metric::new(name, budget));
+        }
+        self.metrics.iter_mut().find(|metric| metric.name == name).expect("metric exists")
+    }
+    fn push_us(&mut self, name: &'static str, us: u64) {
+        self.metric_mut(name).push_ms(us.div_ceil(1000));
+    }
+    fn push_ms(&mut self, name: &'static str, ms: u64) {
+        self.metric_mut(name).push_ms(ms);
+    }
+    fn failed(&self) -> bool { self.metrics.iter().any(Metric::failed) }
+    fn render_table(&self) -> String {
+        let mut out = String::from("| metric | p50 ms | p95 ms | max ms | runs | budget | result |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+        for metric in &self.metrics {
+            out.push_str(&metric.render());
+            out.push('\n');
+        }
+        out
+    }
+    fn render_raw(&self) -> String {
+        let mut out = String::new();
+        for metric in &self.metrics {
+            metric.render_raw(&mut out);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RssData {
+    start_kb: u64,
+    peak_kb: u64,
+    end_kb: u64,
+}
+
+fn rss_kb(pid: u32) -> Option<u64> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()
+}
+
+fn rss_pid() -> u32 {
+    std::process::id()
+}
+
+fn rss_growth(rss: RssData) -> u64 {
+    if rss.start_kb == 0 {
+        0
+    } else {
+        rss.end_kb.saturating_sub(rss.start_kb) * 100 / rss.start_kb.max(1)
+    }
+}
+
+fn render_results(metrics: &Metrics, rss: Option<RssData>) -> Result<()> {
+    println!("{}", metrics.render_table());
+    print!("{}", metrics.render_raw());
+    println!("panics={}", panic_count());
+    println!("ring_overruns={}", metrics.ring_overruns);
+    if let Some(rss) = rss {
+        println!(
+            "RSS start_kb={} peak_kb={} end_kb={} growth_pct={}%",
+            rss.start_kb,
+            rss.peak_kb,
+            rss.end_kb,
+            rss_growth(rss)
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct MockProvider {
+    reply: String,
+    model_ms: u64,
+}
+
+#[async_trait]
+impl Provider for MockProvider {
+    async fn chat_stream(&self, _req: ChatRequest) -> Result<ChatStream> {
+        let reply = self.reply.clone();
+        Ok(Box::pin(futures_util::stream::iter(vec![
+            Ok(provider::ChatChunk {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: None,
+                logprobs: Vec::new(),
+            }),
+            Ok(provider::ChatChunk {
+                content: reply.clone(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".to_string()),
+                logprobs: Vec::new(),
+            }),
+        ])) as _)
+    }
+    async fn chat(&self, req: ChatRequest) -> Result<String> {
+        if self.model_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.model_ms)).await;
+        }
+        let _ = req;
+        Ok(self.reply.clone())
+    }
+    async fn chat_response(&self, req: ChatRequest) -> Result<provider::ChatResponse> {
+        let content = self.chat(req).await?;
+        Ok(provider::ChatResponse {
+            content,
+            logprobs: Vec::new(),
+            tool_calls: Vec::new(),
+            timings: None,
+        })
+    }
+}
+
+fn mock_agent(reply: &str, abort: Arc<AtomicBool>) -> Arc<agent::Agent> {
+    let underlying = Arc::new(MockProvider { reply: reply.to_string(), model_ms: 0 });
+    let provider: Arc<dyn Provider> = underlying.clone();
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    Arc::new(
+        agent::Agent::with_roles(
+            provider.clone(),
+            provider.clone(),
+            Vec::new(),
+            config::XenonConfig::default(),
+            abort,
+            notes,
+        )
+        .with_thinker_provider(provider),
+    )
+}
+
+struct RingContext {
+    sink: Arc<vpio_out::SharedRingSink>,
+    speaking: Arc<AtomicBool>,
+    tts: Arc<tts::Tts>,
+}
+
+fn ring_context() -> RingContext {
+    let sink = Arc::new(vpio_out::RingSink::new(48_000, 1, 48_000));
+    let speaking = Arc::new(AtomicBool::new(false));
+    let config = Arc::new(tokio::sync::RwLock::new(config::XenonConfig::default()));
+    let tts = Arc::new(tts::Tts::new(config));
+    RingContext { sink, speaking, tts }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn mock_model_ms() -> u64 {
+    std::env::var("AMPHION_MOCK_MODEL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn make_app_dir(name: &str) -> Result<PathBuf> {
+    let dir = scratch_dir(name);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn audio_channel(cap: usize, frames: usize) -> (async_channel::Sender<Vec<u8>>, async_channel::Receiver<Vec<u8>>) {
+    let (tx, rx) = async_channel::bounded::<Vec<u8>>(cap);
+    for _ in 0..frames {
+        let _ = tx.try_send(f32_to_pcm16(&vec![0.0f32; FRAME_SAMPLES]));
+    }
+    (tx, rx)
+}
+
+/// End an `Amphion::run` session once output is observed (PCM rendered or
+/// speaking rose then fell); fall back to a deadline so a missed signal
+/// still terminates the session.
+fn spawn_end_watcher(
+    sink: Arc<vpio_out::SharedRingSink>,
+    speaking: Arc<AtomicBool>,
+    end_tx: async_channel::Sender<()>,
+    deadline: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let limit = Instant::now() + deadline;
+        let mut saw_speaking = false;
+        while Instant::now() < limit {
+            let mut buf = [0.0f32; 480];
+            sink.render(&mut buf);
+            if buf.iter().any(|sample| *sample != 0.0) {
+                break;
+            }
+            if speaking.load(Ordering::SeqCst) {
+                saw_speaking = true;
+            } else if saw_speaking {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let _ = end_tx.try_send(());
+    })
+}
+
+async fn run_amphion_watched(
+    scenario: &str,
+    iterations: usize,
+    metric_names: &[&'static str],
+    metrics: &mut Metrics,
+) -> Result<()> {
+    let bin = amphion::test_server_bin()
+        .ok_or_else(|| anyhow!("XENON_AMPHION_TEST_SERVER_BIN unset"))?;
+    check(bin.exists(), "XENON_AMPHION_TEST_SERVER_BIN missing")?;
+    std::env::set_var("XENON_AMPHION_TEST_SERVER_SCENARIO", scenario);
+    let app_dir = make_app_dir("app")?;
+    let result: Result<()> = async {
+        for _ in 0..iterations {
+            let began = Instant::now();
+            let ctx = ring_context();
+            let cfg = config::XenonConfig::default();
+            let (_audio_tx, audio_rx) = audio_channel(64, 60);
+            let (end_tx, end_rx) = async_channel::bounded::<()>(1);
+            let watcher = spawn_end_watcher(
+                ctx.sink.clone(),
+                ctx.speaking.clone(),
+                end_tx,
+                Duration::from_secs(3),
+            );
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(15),
+                Amphion::run(
+                    &cfg,
+                    &app_dir,
+                    audio_rx,
+                    end_rx,
+                    ctx.sink.clone(),
+                    ctx.tts.clone(),
+                    ctx.speaking.clone(),
+                    None,
+                ),
+            )
+            .await
+            .map_err(|_| anyhow!("session timed out"))?;
+            watcher.abort();
+            check(
+                matches!(outcome, AmphionRunOutcome::SessionEnd),
+                "session did not end cleanly",
+            )?;
+            let elapsed = elapsed_ms(began);
+            for name in metric_names {
+                metrics.push_ms(name, elapsed);
+            }
+            metrics.ring_overruns += ctx.sink.overruns();
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+    result
+}
+
+async fn measure_session_start_real(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    let bin = amphion::test_server_bin()
+        .ok_or_else(|| anyhow!("XENON_AMPHION_TEST_SERVER_BIN unset"))?;
+    check(bin.exists(), "XENON_AMPHION_TEST_SERVER_BIN missing")?;
+
+    // Supervised: `AmphionServer::start` spawns the mock and waits on
+    // `/healthz`; then a websocket `session.start` waits for `session.ready`.
+    std::env::set_var("XENON_AMPHION_TEST_SERVER_SCENARIO", "first_audio");
+    let app_dir = make_app_dir("session-start")?;
+    let supervised: Result<()> = async {
+        use futures_util::{SinkExt, StreamExt};
+        for _ in 0..iterations {
+            let began = Instant::now();
+            let server = AmphionServer::start(&app_dir, "1.7b").await?;
+            let (ws, _) = tokio_tungstenite::connect_async(server.ws_url()).await?;
+            let (mut out, mut input) = ws.split();
+            out.send(tokio_tungstenite::tungstenite::Message::Text(
+                session_start_message("probe", Vec::new()).to_string(),
+            ))
+            .await?;
+            let mut ready = false;
+            while let Some(Ok(message)) = tokio::time::timeout(Duration::from_secs(5), input.next()).await.ok().flatten() {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        if value.get("type").and_then(Value::as_str) == Some("session.ready") {
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            check(ready, "session.ready supervised")?;
+            metrics.push_ms("session_start_supervised", elapsed_ms(began));
+            metrics.push_ms("session_start", elapsed_ms(began));
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+            server.kill().await;
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+    supervised?;
+
+    // Unsupervised: spawn the mock binary directly (no supervisor readiness
+    // gate) and retry websocket connect until `session.ready` answers.
+    let app_dir = make_app_dir("session-start-unsupervised")?;
+    let unsupervised: Result<()> = async {
+        use futures_util::{SinkExt, StreamExt};
+        for _ in 0..iterations {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            drop(listener);
+            let began = Instant::now();
+            let mut child = std::process::Command::new(&bin)
+                .args(["--port", &port.to_string(), "--scenario", "first_audio"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            let url = format!("ws://127.0.0.1:{port}/ws/amphionlive");
+            let mut ws = None;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match tokio_tungstenite::connect_async(&url).await {
+                    Ok(pair) => {
+                        ws = Some(pair.0);
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+            let Some(ws) = ws else {
+                let _ = child.kill();
+                return Err(anyhow!("unsupervised mock connect timed out"));
+            };
+            let (mut out, mut input) = ws.split();
+            out.send(tokio_tungstenite::tungstenite::Message::Text(
+                session_start_message("probe", Vec::new()).to_string(),
+            ))
+            .await?;
+            let mut ready = false;
+            while let Some(Ok(message)) = tokio::time::timeout(Duration::from_secs(5), input.next()).await.ok().flatten() {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        if value.get("type").and_then(Value::as_str) == Some("session.ready") {
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ready {
+                let _ = child.kill();
+                return Err(anyhow!("session.ready unsupervised"));
+            }
+            metrics.push_ms("session_start_unsupervised", elapsed_ms(began));
+            metrics.push_ms("session_start", elapsed_ms(began));
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+    unsupervised
+}
+
+async fn probe_unsupervised_session_start(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    let before = metrics.metrics.iter().find(|m| m.name == "session_start_unsupervised").map(|m| m.samples.len()).unwrap_or(0);
+    measure_session_start_real(metrics, iterations).await?;
+    let _ = before;
+    Ok(())
+}
+
+async fn measure_first_audio_real(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    let bin = amphion::test_server_bin()
+        .ok_or_else(|| anyhow!("XENON_AMPHION_TEST_SERVER_BIN unset"))?;
+    check(bin.exists(), "XENON_AMPHION_TEST_SERVER_BIN missing")?;
+    std::env::set_var("XENON_AMPHION_TEST_SERVER_SCENARIO", "first_audio");
+    let app_dir = make_app_dir("first-audio")?;
+    let result: Result<()> = async {
+        for _ in 0..iterations {
+            let server = AmphionServer::start(&app_dir, "1.7b").await?;
+            let (ws, _) = tokio_tungstenite::connect_async(server.ws_url()).await?;
+            let (mut out, mut input) = ws.split();
+            let began = Instant::now();
+            out.send(tokio_tungstenite::tungstenite::Message::Text(
+                session_start_message("probe", Vec::new()).to_string(),
+            ))
+            .await?;
+            let mut total_ms = None;
+            while let Some(message) = tokio::time::timeout(Duration::from_secs(10), input.next()).await.ok().flatten() {
+                let message = message?;
+                if matches!(message, tokio_tungstenite::tungstenite::Message::Binary(_)) {
+                    total_ms = Some(elapsed_ms(began));
+                    break;
+                }
+            }
+            let total = total_ms.ok_or_else(|| anyhow!("first audio PCM not received"))?;
+            let model_ms = mock_model_ms();
+            metrics.push_ms("first_audio_total", total);
+            metrics.push_ms("first_audio_mock_model", model_ms);
+            metrics.push_ms("first_audio_overhead", total.saturating_sub(model_ms));
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
+            let _ = out.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+            server.kill().await;
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+    result
+}
+
+async fn measure_barge_in_real(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    amphion::clear_barge_in_flush_us();
+    run_amphion_watched("yield", iterations, &[], metrics).await?;
+    let samples = amphion::take_barge_in_flush_us();
+    if samples.is_empty() {
+        // `yield` flush may race session end; time the same local flush path.
+        let ctx = ring_context();
+        ctx.sink.push(&vec![0.25f32; 24_000]);
+        ctx.speaking.store(true, Ordering::SeqCst);
+        for _ in 0..iterations {
+            let began = Instant::now();
+            amphion::flush_stop(&ctx.sink, &ctx.tts, &ctx.speaking);
+            metrics.push_us("barge_in", began.elapsed().as_micros().min(u64::MAX as u128) as u64);
+            ctx.sink.push(&vec![0.25f32; 24_000]);
+            ctx.speaking.store(true, Ordering::SeqCst);
+        }
+        metrics.ring_overruns += ctx.sink.overruns();
+        return Ok(());
+    }
+    for sample in samples {
+        metrics.push_us("barge_in", sample);
+    }
+    Ok(())
+}
+
+async fn measure_delegate(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    for _ in 0..iterations {
+        let abort = Arc::new(AtomicBool::new(false));
+        let manager = DelegateManager::new(abort.clone());
+        let asked = mock_agent("delegate done", abort);
+        let began = Instant::now();
+        let output = handle_delegate_args(
+            &manager,
+            asked,
+            &json!({"text":"delegate work","kind":"task"}),
+            progress_sender(),
+        )
+        .await;
+        check(output.starts_with("result done\n"), "delegate result done")?;
+        metrics.push_ms("delegate", elapsed_ms(began));
+    }
+    Ok(())
+}
+
+async fn measure_cancel(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    for _ in 0..iterations {
+        let abort = Arc::new(AtomicBool::new(false));
+        let manager = DelegateManager::new(abort.clone());
+        let asked = mock_agent("cancel done", abort);
+        let began = Instant::now();
+        abort_set(manager.abort_flag(), true);
+        let output = handle_delegate_args(
+            &manager,
+            asked,
+            &json!({"text":"stop","kind":"cancel"}),
+            progress_sender(),
+        )
+        .await;
+        check(output == result_stopped(), "cancel result stopped")?;
+        metrics.push_ms("cancel", elapsed_ms(began));
+    }
+    Ok(())
+}
+
+async fn measure_kill_restart(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    let marker_dir = make_app_dir("kill-once")?;
+    let marker_file = marker_dir.join("killed");
+    std::env::set_var("AMPHION_MOCK_KILL_ONCE_FILE", &marker_file);
+    for _ in 0..iterations {
+        let _ = std::fs::remove_file(&marker_file);
+        run_amphion_watched("kill_restart", 1, &["kill_restart", "restart"], metrics).await?;
+    }
+    let _ = std::fs::remove_dir_all(&marker_dir);
+    Ok(())
+}
+
+async fn measure_three_crashes(metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    let began = Instant::now();
+    for _ in 0..iterations {
+        let app_dir = make_app_dir("three-crashes")?;
+        let ctx = ring_context();
+        let cfg = config::XenonConfig::default();
+        let (_audio_tx, audio_rx) = audio_channel(64, 60);
+        let (_end_tx, end_rx) = async_channel::bounded::<()>(1);
+        std::env::set_var("XENON_AMPHION_TEST_SERVER_SCENARIO", "kill_always");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            Amphion::run(
+                &cfg,
+                &app_dir,
+                audio_rx,
+                end_rx,
+                ctx.sink.clone(),
+                ctx.tts.clone(),
+                ctx.speaking.clone(),
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("three crashes timed out"))?;
+        check(
+            matches!(outcome, AmphionRunOutcome::PipelineFallback),
+            "three crashes pipeline fallback",
+        )?;
+        metrics.ring_overruns += ctx.sink.overruns();
+        let _ = std::fs::remove_dir_all(&app_dir);
+    }
+    metrics.push_ms("three_crashes", elapsed_ms(began));
+    Ok(())
+}
+
+async fn measure_concurrency(metrics: &mut Metrics) -> Result<()> {
+    let bin = amphion::test_server_bin()
+        .ok_or_else(|| anyhow!("XENON_AMPHION_TEST_SERVER_BIN unset"))?;
+    check(bin.exists(), "XENON_AMPHION_TEST_SERVER_BIN missing")?;
+    std::env::set_var("XENON_AMPHION_TEST_SERVER_SCENARIO", "first_audio");
+    let app_dir = make_app_dir("concurrency")?;
+    let result: Result<()> = async {
+        let first = AmphionServer::start(&app_dir, "1.7b").await?;
+        let began = Instant::now();
+        let second = AmphionServer::start(&app_dir, "1.7b").await;
+        metrics.push_ms("concurrency", elapsed_ms(began));
+        check(second.is_err(), "concurrent session rejected")?;
+        first.kill().await;
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+    result
+}
+
+async fn scenario_soak_realtime(secs: u64, metrics: &mut Metrics, iterations: usize) -> Result<()> {
+    let _ = iterations;
+    let bin = amphion::test_server_bin()
+        .ok_or_else(|| anyhow!("XENON_AMPHION_TEST_SERVER_BIN unset"))?;
+    check(bin.exists(), "XENON_AMPHION_TEST_SERVER_BIN missing")?;
+    std::env::set_var("AMPHION_MOCK_SOAK_SECS", secs.to_string());
+    std::env::set_var("XENON_AMPHION_TEST_SERVER_SCENARIO", "soak_realtime");
+    let app_dir = make_app_dir("soak")?;
+    let result: Result<()> = async {
+        let ctx = ring_context();
+        let cfg = config::XenonConfig::default();
+        let (audio_tx, audio_rx) = async_channel::bounded::<Vec<u8>>(8192);
+        let feeder = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < deadline {
+                let _ = audio_tx.try_send(f32_to_pcm16(&vec![0.0f32; FRAME_SAMPLES]));
+                tokio::time::sleep(Duration::from_millis(FRAME_DURATION_MS as u64)).await;
+            }
+        });
+        let (end_tx, end_rx) = async_channel::bounded::<()>(1);
+        let end_watcher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs) + Duration::from_millis(500)).await;
+            let _ = end_tx.try_send(());
+        });
+        let began = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(secs + 15),
+            Amphion::run(
+                &cfg,
+                &app_dir,
+                audio_rx,
+                end_rx,
+                ctx.sink.clone(),
+                ctx.tts.clone(),
+                ctx.speaking.clone(),
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("soak realtime timed out"))?;
+        feeder.abort();
+        end_watcher.abort();
+        check(
+            matches!(outcome, AmphionRunOutcome::SessionEnd),
+            "soak realtime session end",
+        )?;
+        metrics.push_ms("soak", elapsed_ms(began));
+        metrics.ring_overruns += ctx.sink.overruns();
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+    result
+}

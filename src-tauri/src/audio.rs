@@ -28,7 +28,7 @@ use whisper_rs::{
 };
 
 use crate::audio_dsp::{
-    rms, resample_linear, NoiseGate, Segmenter, WAKE_MAX_SEG_MS, WAKE_MIN_SEG_MS,
+    resample_linear, rms, NoiseGate, Segmenter, WAKE_MAX_SEG_MS, WAKE_MIN_SEG_MS,
     WAKE_TRANSCRIBE_MS,
 };
 use crate::config::XenonConfig;
@@ -209,6 +209,146 @@ pub fn classify_mic_error(err_text: &str, mic_granted: bool) -> MicErrorKind {
 }
 
 fn worker(
+    cmd_rx: Receiver<Command>,
+    app: AppHandle,
+    config: Arc<RwLock<XenonConfig>>,
+    audio_tx: Sender<AudioEvent>,
+    speaking: Arc<AtomicBool>,
+    tts: Arc<crate::tts::Tts>,
+) {
+    // Snapshot once per session. AmphionLive failure falls back for this
+    // session only; shared configuration is never rewritten or restored.
+    let session_cfg = config.try_read().map(|c| c.clone()).unwrap_or_default();
+    if session_cfg.voice_engine == crate::config::VoiceEngine::AmphionLive {
+        let (cmd_rx, outcome) = worker_amphion(
+            cmd_rx,
+            app.clone(),
+            session_cfg,
+            speaking.clone(),
+            tts.clone(),
+        );
+        if matches!(outcome, crate::amphion::AmphionRunOutcome::PipelineFallback) {
+            worker_pipeline(cmd_rx, app, config, audio_tx, speaking, tts);
+        }
+        return;
+    }
+    worker_pipeline(cmd_rx, app, config, audio_tx, speaking, tts)
+}
+
+/// Optional AmphionLive full-duplex session. Uses VPIO + AEC on macOS,
+/// converts native 48 kHz (or device-native) mono input to 16 kHz PCM16
+/// frames, and renders server PCM through the same VPIO output used for AEC.
+/// No pipeline state or shared config is mutated.
+fn worker_amphion(
+    cmd_rx: Receiver<Command>,
+    app: AppHandle,
+    cfg: XenonConfig,
+    speaking: Arc<AtomicBool>,
+    tts: Arc<crate::tts::Tts>,
+) -> (Receiver<Command>, crate::amphion::AmphionRunOutcome) {
+    let output_sink = std::sync::Arc::new(crate::vpio_out::RingSink::new(48_000, 1, 24_000));
+    let (audio_tx, audio_rx) = async_channel::unbounded::<Vec<u8>>();
+    let (end_tx, end_rx) = async_channel::unbounded::<()>();
+
+    let outcome = tauri::async_runtime::block_on(async {
+        // Bring up AEC capture/output before starting the full-duplex server.
+        #[cfg(target_os = "macos")]
+        let vpio = match crate::vpio::VpioCapture::start(Some(output_sink.clone())) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = app.emit(
+                    "xenon-notice",
+                    format!("AmphionLive capture unavailable: {e:#}; using pipeline"),
+                );
+                return crate::amphion::AmphionRunOutcome::PipelineFallback;
+            }
+        };
+        #[cfg(target_os = "macos")]
+        tts.set_vpio_sink(Some(output_sink.clone()));
+
+        let producer = async {
+            #[cfg(target_os = "macos")]
+            {
+                let native_rate = vpio.native_rate().max(1);
+                let native_chunk_samples =
+                    (native_rate * crate::amphion::FRAME_DURATION_MS / 1_000).max(1) as usize;
+                let mut native_pending: Vec<f32> = Vec::new();
+                let mut scratch: Vec<f32> = Vec::new();
+                let mut last_activity = Instant::now();
+                let idle_for = Duration::from_secs(crate::amphion::IDLE_MINUTES * 60);
+
+                loop {
+                    scratch.clear();
+                    vpio.pop_captured(&mut scratch);
+                    if !scratch.is_empty() {
+                        if crate::audio_dsp::rms(&scratch) > 0.01 {
+                            last_activity = Instant::now();
+                        }
+                        native_pending.extend_from_slice(&scratch);
+                        while native_pending.len() >= native_chunk_samples {
+                            let native_chunk: Vec<f32> =
+                                native_pending.drain(..native_chunk_samples).collect();
+                            let at_16k = crate::audio_dsp::resample_linear(
+                                &native_chunk,
+                                native_rate,
+                                crate::amphion::INPUT_SAMPLE_RATE_HZ,
+                            );
+                            let pcm = crate::amphion::f32_to_pcm16(&at_16k);
+                            if audio_tx.send(pcm).await.is_err() {
+                                let _ = end_tx.send(()).await;
+                                return;
+                            }
+                        }
+                    }
+                    if last_activity.elapsed() >= idle_for {
+                        let _ = end_tx.send(()).await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _audio_tx = audio_tx;
+                std::future::pending::<()>().await;
+            }
+        };
+
+        let app_data_dir = crate::config::app_data_dir();
+        let amphion_run = crate::amphion::Amphion::run(
+            &cfg,
+            &app_data_dir,
+            audio_rx,
+            end_rx,
+            output_sink.clone(),
+            tts.clone(),
+            speaking.clone(),
+            Some(app),
+        );
+
+        let mut amphion_run = Box::pin(amphion_run);
+        let mut producer = Box::pin(producer);
+        tokio::select! {
+            outcome = &mut amphion_run => outcome,
+            // The producer owns `end_tx`. On idle it sends `end` and returns;
+            // on capture loss it sends `end`. Never cancel an in-flight session
+            // before `run_once_ws` has emitted `session.end`.
+            _ = &mut producer => (&mut amphion_run).await,
+        }
+    });
+
+    // Restore every shared output/capture scope; leave `voice_engine` exactly
+    // as the user set it. Pipeline fallback opens its own capture afterwards.
+    output_sink.clear();
+    tts.stop();
+    speaking.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    tts.set_vpio_sink(None);
+
+    (cmd_rx, outcome)
+}
+
+fn worker_pipeline(
     cmd_rx: Receiver<Command>,
     app: AppHandle,
     config: Arc<RwLock<XenonConfig>>,
@@ -473,7 +613,8 @@ impl Worker {
         // Wake-word / always mode keeps a warm mic: mark it wanted so the
         // retry loop reopens on failure. Hotkey/always-with-force sessions do
         // not keep retrying after the window closes.
-        self.mic_want_open = self.cfg.listen_mode == "always" || self.cfg.listen_mode == "wake_word";
+        self.mic_want_open =
+            self.cfg.listen_mode == "always" || self.cfg.listen_mode == "wake_word";
 
         match self.open_capture() {
             Ok(()) => {
@@ -488,10 +629,7 @@ impl Worker {
                     // Schedule a retry instead of giving up until restart.
                     self.mic_retry_at = Some(Instant::now() + self.mic_retry_delay);
                     self.mic_retry_delay = next_mic_backoff(self.mic_retry_delay);
-                    log::info!(
-                        "audio: will retry microphone in {:?}",
-                        self.mic_retry_delay
-                    );
+                    log::info!("audio: will retry microphone in {:?}", self.mic_retry_delay);
                 }
                 self.close_session();
             }
@@ -508,7 +646,6 @@ impl Worker {
             );
         }
     }
-
 
     /// True while any capture (cpal or VPIO) is open.
     fn capture_open(&self) -> bool {
@@ -632,9 +769,7 @@ impl Worker {
         if rate == TARGET_RATE {
             log::debug!("audio: capture at native {rate} Hz, no resample (channels={channels})");
         } else {
-            log::debug!(
-                "audio: resample path {rate} Hz -> {TARGET_RATE} Hz (channels={channels})"
-            );
+            log::debug!("audio: resample path {rate} Hz -> {TARGET_RATE} Hz (channels={channels})");
         }
 
         // The first mic open can block for a long time while macOS shows the
@@ -718,8 +853,7 @@ impl Worker {
                 device.build_input_stream::<i8, _, _>(
                     &cfg,
                     move |data: &[i8], _| {
-                        let f: Vec<f32> =
-                            data.iter().map(|&x| x as f32 / i8::MAX as f32).collect();
+                        let f: Vec<f32> = data.iter().map(|&x| x as f32 / i8::MAX as f32).collect();
                         push_mono(&f, channels, &tx)
                     },
                     err_cb,
@@ -1032,7 +1166,11 @@ impl Worker {
             let mut params = WhisperContextParameters::new();
             // whisper GPU only on Apple Silicon (Intel Metal is broken for
             // large models); an explicit stt_use_gpu overrides the auto choice.
-            params.use_gpu(self.cfg.stt_use_gpu.unwrap_or(cfg!(target_arch = "aarch64")));
+            params.use_gpu(
+                self.cfg
+                    .stt_use_gpu
+                    .unwrap_or(cfg!(target_arch = "aarch64")),
+            );
             match WhisperContext::new_with_params(&path, params) {
                 Ok(ctx) => self.wake_stt = Some(ctx),
                 Err(e) => {
@@ -1089,7 +1227,11 @@ impl Worker {
             }
             log::info!("audio: loading whisper STT model from {path}");
             let mut params = WhisperContextParameters::default();
-            params.use_gpu(self.cfg.stt_use_gpu.unwrap_or(cfg!(target_arch = "aarch64")));
+            params.use_gpu(
+                self.cfg
+                    .stt_use_gpu
+                    .unwrap_or(cfg!(target_arch = "aarch64")),
+            );
             self.stt = Some(WhisperContext::new_with_params(&path, params)?);
         }
         self.stt_last_used = Some(Instant::now());
@@ -1122,7 +1264,10 @@ impl Worker {
         if let Some(last) = self.stt_last_used {
             let idle = Duration::from_secs(self.cfg.stt_unload_minutes.saturating_mul(60));
             if idle.as_secs() > 0 && last.elapsed() >= idle {
-                log::info!("audio: unloading idle STT model (idle > {} min)", self.cfg.stt_unload_minutes);
+                log::info!(
+                    "audio: unloading idle STT model (idle > {} min)",
+                    self.cfg.stt_unload_minutes
+                );
                 self.stt = None;
                 self.stt_last_used = None;
             }
@@ -1148,10 +1293,7 @@ impl Worker {
             // Keep the timer warm while speech is ongoing.
             self.last_speech = Instant::now();
         }
-        if self.capture_open()
-            && self.force
-            && self.last_speech.elapsed() >= FORCE_IDLE_TIMEOUT
-        {
+        if self.capture_open() && self.force && self.last_speech.elapsed() >= FORCE_IDLE_TIMEOUT {
             self.finish_and_close();
         }
         // Bound the silence buffer so the VAD (which re-scans the whole buffer
@@ -1534,7 +1676,11 @@ fn run_stt(
     if text.is_empty() || crate::audio_dsp::is_hallucination(&text) {
         return Ok(None);
     }
-    let confidence = if pn > 0 { (psum / pn as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let confidence = if pn > 0 {
+        (psum / pn as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     Ok(Some(Utterance { text, confidence }))
 }
 
@@ -1573,7 +1719,8 @@ mod tests {
     #[test]
     fn classify_mic_error_distinguishes_permission_from_device() {
         // Missing grant -> permission denied even with a generic cpal message.
-        let cpal_perm = "no supported input config: A backend-specific error has occurred: Unknown property";
+        let cpal_perm =
+            "no supported input config: A backend-specific error has occurred: Unknown property";
         assert_eq!(
             classify_mic_error(cpal_perm, false),
             MicErrorKind::PermissionDenied
@@ -1615,8 +1762,7 @@ mod tests {
         let out = std::env::var_os("XENON_STRESS_OUT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../scripts/stress/out")
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/stress/out")
             });
         std::fs::create_dir_all(&out).unwrap();
         let summary = out.join("stt-summary.tsv");
@@ -1630,7 +1776,10 @@ mod tests {
                 "base.en",
                 home.join("Library/Application Support/com.xenon.app/models/ggml-base.en.bin"),
             ),
-            ("large-v3-turbo", std::path::PathBuf::from(&cfg.whisper_model_path)),
+            (
+                "large-v3-turbo",
+                std::path::PathBuf::from(&cfg.whisper_model_path),
+            ),
         ];
 
         for (name, path) in models {
@@ -1671,7 +1820,9 @@ mod tests {
             let mut rows = Vec::new();
             let mut times = Vec::new();
             for wav in &files {
-                let Ok(bytes) = std::fs::read(wav) else { continue };
+                let Ok(bytes) = std::fs::read(wav) else {
+                    continue;
+                };
                 let samples: Vec<f32> = bytes
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -1750,8 +1901,7 @@ mod tests {
         let mut pctx = WhisperVadContextParams::default();
         pctx.set_n_threads(2);
         pctx.set_use_gpu(false);
-        let mut vad = WhisperVadContext::new(&cfg.vad_model_path, pctx)
-            .expect("load VAD model");
+        let mut vad = WhisperVadContext::new(&cfg.vad_model_path, pctx).expect("load VAD model");
         let silence = vec![0.0f32; TARGET_RATE as usize];
         vad.detect_speech(&silence).expect("vad detect");
         let probs = vad.probabilities().to_vec();
@@ -1775,7 +1925,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "xenon-live-{rate}-{}-{}",
             std::process::id(),
-            text.chars().filter(|c| c.is_alphanumeric()).collect::<String>()
+            text.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).ok()?;
@@ -1868,7 +2020,14 @@ mod tests {
         pctx.set_n_threads(2);
         pctx.set_use_gpu(false);
         let mut vad = WhisperVadContext::new(&cfg.vad_model_path, pctx).expect("load VAD model");
-        let mut seg = Segmenter::new(0.5, 32.0, 30, cfg.silence_ms as u32, WAKE_MIN_SEG_MS, WAKE_MAX_SEG_MS);
+        let mut seg = Segmenter::new(
+            0.5,
+            32.0,
+            30,
+            cfg.silence_ms as u32,
+            WAKE_MIN_SEG_MS,
+            WAKE_MAX_SEG_MS,
+        );
 
         let mut wparams = WhisperContextParameters::new();
         wparams.use_gpu(false);
@@ -1914,8 +2073,7 @@ mod tests {
                         // Same call the worker makes in transcribe_wake (no
                         // initial prompt; seeding the phrase makes whisper drop
                         // the wake phrase from the transcript).
-                        let text =
-                            transcribe_with_context(&ctx, &audio).unwrap_or_default();
+                        let text = transcribe_with_context(&ctx, &audio).unwrap_or_default();
                         eprintln!(
                             "wake segment frames={start}..{end} dur={dur_ms:.0}ms transcript={text:?}"
                         );
@@ -2011,7 +2169,11 @@ mod tests {
 
         // --- 2 min of room noise with a few non-wake sentences sprinkled in ---
         let mut audio48 = brown_noise_48k(total48, 0x1234_5678_9abc_def0);
-        let non_wake = ["What is the weather?", "Hello there", "Testing one two three"];
+        let non_wake = [
+            "What is the weather?",
+            "Hello there",
+            "Testing one two three",
+        ];
         let mut cursor = native_rate as usize * 10; // start after 10 s
         for s in non_wake {
             if let Some(mut clip) = say_wav_rate(s, 48_000) {
@@ -2031,7 +2193,14 @@ mod tests {
         pctx.set_n_threads(2);
         pctx.set_use_gpu(false);
         let mut vad = WhisperVadContext::new(&cfg.vad_model_path, pctx).expect("load VAD model");
-        let mut seg = Segmenter::new(0.5, 32.0, 30, cfg.silence_ms as u32, WAKE_MIN_SEG_MS, WAKE_MAX_SEG_MS);
+        let mut seg = Segmenter::new(
+            0.5,
+            32.0,
+            30,
+            cfg.silence_ms as u32,
+            WAKE_MIN_SEG_MS,
+            WAKE_MAX_SEG_MS,
+        );
         let mut noise_gate = NoiseGate::new();
 
         let mut wparams = WhisperContextParameters::new();
@@ -2106,8 +2275,7 @@ mod tests {
                             let cap = (WAKE_TRANSCRIBE_MS as usize * TARGET_RATE as usize) / 1000;
                             let head = &audio[..audio.len().min(cap)];
                             let t = Instant::now();
-                            let text =
-                                transcribe_with_context(&ctx, head).unwrap_or_default();
+                            let text = transcribe_with_context(&ctx, head).unwrap_or_default();
                             let dt = t.elapsed();
                             stt_calls += 1;
                             stt_cpu += dt;

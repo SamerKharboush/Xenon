@@ -222,6 +222,28 @@
                 <label for="voice_aec">Echo cancellation</label>
                 <div class="hint">Cancel the pet's own voice from the mic (macOS VoiceProcessingIO). Falls back to plain capture when unavailable.</div>
             </div>
+            <div class="field">
+                <label for="voice_engine">Voice Engine</label>
+                <select id="voice_engine">
+                    <option value="pipeline">Local pipeline</option>
+                    <option value="amphionlive">AmphionLive (Apple Silicon)</option>
+                </select>
+                <div class="hint" id="amphion-unsupported" hidden>AmphionLive needs an Apple Silicon Mac</div>
+            </div>
+            <div class="field" id="amphion-size-field">
+                <label for="amphion_size">AmphionLive Size</label>
+                <select id="amphion_size">
+                    <option value="1.7b">1.7b</option>
+                    <option value="4b">4b</option>
+                    <option value="9b">9b</option>
+                </select>
+                <div class="hint" id="amphion-info">Size · download · RAM</div>
+                <div class="hint" id="amphion-status">not installed</div>
+                <div style="display:flex;gap:8px;margin-top:8px;">
+                    <button type="button" class="btn-sm secondary" id="amphion-install">Install</button>
+                    <button type="button" class="btn-sm secondary" id="amphion-remove">Remove</button>
+                </div>
+            </div>
             <div class="checkbox-field">
                 <input type="checkbox" id="voice_backchannel">
                 <label for="voice_backchannel">Backchannel</label>
@@ -1200,6 +1222,186 @@
             }
         }
 
+        // ---- AmphionLive (optional full duplex) ------------------------------
+
+        let lastAmphionStatus = null;
+        let amphionUiState = ''; // '', 'starting', 'downloading', 'error'
+        let amphionProgressPercent = 0;
+        let amphionBusy = false;
+        let amphionError = '';
+
+        function amphionSize() {
+            const el = document.getElementById('amphion_size');
+            return (el && el.value) || '1.7b';
+        }
+
+        function amphionRamRange(size) {
+            if (size === '4b') return '24–35 GB RAM';
+            if (size === '9b') return '36+ GB RAM';
+            return '16–23 GB RAM';
+        }
+
+        function renderAmphion() {
+            const statusEl = document.getElementById('amphion-status');
+            const infoEl = document.getElementById('amphion-info');
+            const unsupportedEl = document.getElementById('amphion-unsupported');
+            const installBtn = document.getElementById('amphion-install');
+            const removeBtn = document.getElementById('amphion-remove');
+            const engineEl = document.getElementById('voice_engine');
+            if (!statusEl || !infoEl) return;
+
+            const status = lastAmphionStatus || {};
+            const size = amphionSize();
+            const downloadBytes = Number(status.download_bytes || 0);
+            const ramGb = Number(status.ram_gb || 0);
+            const progress = Math.max(0, Math.min(100, Math.round(
+                status.downloading ? Number(status.progress_percent || 0) : amphionProgressPercent
+            )));
+
+            let state = 'not installed';
+            if (amphionUiState === 'error') state = 'error';
+            else if (amphionUiState === 'starting') state = 'starting';
+            else if (status.downloading || amphionUiState === 'downloading') state = `downloading ${progress}%`;
+            else if (status.ready) state = 'ready';
+
+            statusEl.textContent = state;
+            statusEl.title = amphionError || '';
+
+            const recommended = status.recommended_size ? ` · recommended ${status.recommended_size}` : '';
+            const currentRam = ramGb > 0 ? ` · ${ramGb.toFixed(1)} GB RAM` : '';
+            let info = `${size} · ${packSize(downloadBytes)} download · ${amphionRamRange(size)}${currentRam}${recommended}`;
+            if (size === '9b' && ramGb > 0 && ramGb < 32) {
+                info += ' · warning: 9b under 32 GB RAM';
+            }
+            infoEl.textContent = info;
+
+            const platformAvailable = !!status.platform_available;
+            if (unsupportedEl) {
+                unsupportedEl.hidden = platformAvailable;
+                unsupportedEl.textContent = 'AmphionLive needs an Apple Silicon Mac';
+            }
+            if (engineEl) {
+                const amphionOption = engineEl.querySelector('option[value="amphionlive"]');
+                if (amphionOption) amphionOption.disabled = !platformAvailable;
+            }
+            if (installBtn) installBtn.disabled = amphionBusy || !platformAvailable;
+            if (removeBtn) removeBtn.disabled = amphionBusy;
+        }
+
+        async function refreshAmphion() {
+            try {
+                lastAmphionStatus = await invoke('amphion_status', { amphion_size: amphionSize() });
+                if (lastAmphionStatus.downloading) {
+                    amphionProgressPercent = Number(lastAmphionStatus.progress_percent || 0);
+                }
+                amphionError = '';
+            } catch (e) {
+                lastAmphionStatus = lastAmphionStatus || {};
+                amphionUiState = 'error';
+                amphionError = String(e);
+            }
+            renderAmphion();
+        }
+
+        function isAmphionComponent(id) {
+            return id === 'pack' || id === 'amphion' || id === 'amphion-rt' ||
+                id === 'amphion-1.7b' || id === 'amphion-4b' || id === 'amphion-9b' ||
+                id === 'amphion-talker-qwen3tts';
+        }
+
+        async function installAmphion() {
+            if (amphionBusy) return;
+            amphionBusy = true;
+            amphionUiState = 'starting';
+            amphionError = '';
+            renderAmphion();
+            let ok = false;
+            try {
+                await invoke('amphion_install', {
+                    args: {
+                        amphion_size: amphionSize(),
+                        accepted_licences: [],
+                    },
+                });
+                ok = true;
+            } catch (e) {
+                amphionUiState = 'error';
+                amphionError = String(e);
+            }
+            amphionBusy = false;
+            if (ok) {
+                amphionUiState = '';
+                await refreshAmphion();
+            } else {
+                renderAmphion();
+            }
+        }
+
+        async function removeAmphion() {
+            if (amphionBusy) return;
+            amphionBusy = true;
+            amphionUiState = 'starting';
+            amphionError = '';
+            renderAmphion();
+            let ok = false;
+            try {
+                await invoke('amphion_remove', { args: { component: 'amphion' } });
+                ok = true;
+            } catch (e) {
+                amphionUiState = 'error';
+                amphionError = String(e);
+            }
+            amphionBusy = false;
+            if (ok) {
+                amphionUiState = '';
+                await refreshAmphion();
+            } else {
+                renderAmphion();
+            }
+        }
+
+        function initAmphionSettings() {
+            const engineEl = document.getElementById('voice_engine');
+            const sizeEl = document.getElementById('amphion_size');
+            const installBtn = document.getElementById('amphion-install');
+            const removeBtn = document.getElementById('amphion-remove');
+            if (sizeEl && !sizeEl.value) sizeEl.value = '1.7b';
+            if (engineEl && !engineEl.value) engineEl.value = 'pipeline';
+            if (sizeEl) sizeEl.addEventListener('change', () => {
+                amphionUiState = amphionUiState === 'error' ? '' : amphionUiState;
+                refreshAmphion();
+            });
+            if (installBtn) installBtn.addEventListener('click', installAmphion);
+            if (removeBtn) removeBtn.addEventListener('click', removeAmphion);
+            window.addEventListener('pack://progress', (event) => {
+                const p = event.detail || {};
+                const id = p.component || '';
+                if (!isAmphionComponent(id)) return;
+                if (id === 'pack') {
+                    if (p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled') {
+                        amphionUiState = p.phase === 'done' ? '' : 'error';
+                        refreshAmphion();
+                    }
+                    return;
+                }
+                if (p.phase === 'error' || p.phase === 'cancelled') {
+                    amphionUiState = 'error';
+                    amphionError = p.phase;
+                } else if (p.phase === 'done') {
+                    // Keep `starting`/`downloading` until refresh confirms.
+                    refreshAmphion();
+                } else {
+                    amphionUiState = 'downloading';
+                    if (p.total > 0) {
+                        amphionProgressPercent = Math.max(0, Math.min(100, Math.round(100 * p.done / p.total)));
+                    }
+                }
+                renderAmphion();
+                if (amphionBusy) refreshAmphion();
+            });
+            renderAmphion();
+        }
+
         // ---- Config load / save ----------------------------------------------
 
         async function loadConfig() {
@@ -1226,6 +1428,8 @@
                 document.getElementById('wake_word_enabled').checked = config.wake_word_enabled !== false;
                 document.getElementById('tts_enabled').checked = config.tts_enabled !== false;
                 document.getElementById('voice_aec').checked = config.voice_aec !== false;
+                document.getElementById('voice_engine').value = config.voice_engine || 'pipeline';
+                document.getElementById('amphion_size').value = config.amphion_size || '1.7b';
                 document.getElementById('voice_backchannel').checked = config.voice_backchannel !== false;
                 document.getElementById('voice_barge_in_ms').value = config.voice_barge_in_ms ?? 250;
                 document.getElementById('tts_kind').value = config.tts_kind || '';
@@ -1279,6 +1483,7 @@
                 loadPluginCatalog();
                 document.getElementById('mail_tools_enabled').checked = config.mail_tools_enabled !== false;
 
+                await refreshAmphion();
                 renderRoleSelects();
                 renderProfiles();
                 refreshUpdateStatus();
@@ -1477,6 +1682,8 @@
             config.wake_word_enabled = document.getElementById('wake_word_enabled').checked;
             config.tts_enabled = document.getElementById('tts_enabled').checked;
             config.voice_aec = document.getElementById('voice_aec').checked;
+            config.voice_engine = document.getElementById('voice_engine').value || 'pipeline';
+            config.amphion_size = document.getElementById('amphion_size').value || '1.7b';
             config.voice_backchannel = document.getElementById('voice_backchannel').checked;
             config.voice_barge_in_ms = Number(document.getElementById('voice_barge_in_ms').value) || 250;
             config.tts_kind = document.getElementById('tts_kind').value;
@@ -2062,6 +2269,7 @@
         loadPresets();
 
         wireReflex();
+        initAmphionSettings();
         loadConfig().then(loadVoices);
         refreshPermissions();
         loadLocalPack();

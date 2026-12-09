@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
-use tauri::Manager;
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 use tokio::sync::{watch, Mutex};
 
 use crate::config::{app_data_dir, XenonConfig};
@@ -35,7 +35,12 @@ pub const ENGINE_ID: &str = "engine";
 /// component is NOT installed. (Marker-free: a partially extracted dir lacks
 /// one and is re-installed; extraction goes to a temp dir + atomic rename.)
 /// Pocket packages ship `lm_main*.onnx` + `vocab.json` instead.
-pub const TTS_REQUIRED_FILES: &[&str] = &["model.onnx", "tokens.txt", "voices.bin", "lexicon-us-en.txt"];
+pub const TTS_REQUIRED_FILES: &[&str] = &[
+    "model.onnx",
+    "tokens.txt",
+    "voices.bin",
+    "lexicon-us-en.txt",
+];
 
 /// Required files for a Pocket TTS package dir.
 pub const POCKET_REQUIRED_FILES: &[&str] = &["vocab.json"];
@@ -52,6 +57,21 @@ pub enum Kind {
     Vad,
     Tts,
     Reflex,
+    Duplex,
+}
+
+/// One downloaded file inside a `kind=duplex` component directory.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ComponentFile {
+    /// Relative path inside the component directory.
+    #[serde(default, alias = "name", alias = "path", alias = "rfilename")]
+    pub file: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +88,11 @@ pub struct Component {
     pub sha256: String,
     #[serde(default)]
     pub size: u64,
+    /// Per-file downloads for `kind=duplex` components. `file`/`url`/
+    /// `sha256`/`size` above remain valid for single-file components and for
+    /// a `kind=duplex` archive runtime pack.
+    #[serde(default)]
+    pub files: Vec<ComponentFile>,
     #[serde(default)]
     pub licence: String,
     #[serde(default)]
@@ -92,7 +117,78 @@ impl Component {
         self.model_id.as_deref().unwrap_or(&self.id)
     }
     pub fn display_name(&self) -> &str {
-        if self.name.is_empty() { &self.id } else { &self.name }
+        if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
+
+    /// Structural validation. Remote acceptance adds URL allow-listing,
+    /// licence and real-hash checks; install adds sha256 verification.
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() {
+            bail!("component id is empty");
+        }
+        if self.kind != Kind::Duplex {
+            return Ok(());
+        }
+        // Bundled `amphion-rt` placeholder: real runtime-pack artifact +
+        // sha256 + size not yet published (see FINAL REPORT TODO). Only the
+        // fully-empty placeholder shape is accepted here; remote manifests
+        // are checked strictly in `pack_remote::verify_signed_manifest`.
+        if self.id == "amphion-rt"
+            && self.files.is_empty()
+            && self.file.is_empty()
+            && self.url.is_empty()
+            && self.size == 0
+            && self.sha256.len() == 64
+            && self.sha256.chars().all(|c| c == '0')
+        {
+            return Ok(());
+        }
+        if !self.files.is_empty() {
+            for f in &self.files {
+                validate_relative_file(&f.file, &self.id)?;
+                if f.url.is_empty() {
+                    bail!("component {} file {} has no url", self.id, f.file);
+                }
+                require_real_sha(&f.sha256, &format!("{}:{}", self.id, f.file))?;
+                if f.size == 0 {
+                    bail!("component {} file {} has no size", self.id, f.file);
+                }
+            }
+            return Ok(());
+        }
+        // Single-archive runtime packs use the legacy `file` + `url` +
+        // `sha256` + `size` fields, published to a `kind=duplex` target.
+        validate_relative_file(&self.file, &self.id)?;
+        if self.url.is_empty() {
+            bail!("component {} has no url", self.id);
+        }
+        require_real_sha(&self.sha256, &self.id)?;
+        if self.size == 0 {
+            bail!("component {} has no size", self.id);
+        }
+        Ok(())
+    }
+
+    /// Total downloadable bytes for progress. `0` = unknown, matching pack.
+    pub fn download_size(&self) -> u64 {
+        if self.kind == Kind::Duplex && !self.files.is_empty() {
+            self.files.iter().map(|f| f.size).sum()
+        } else {
+            self.size
+        }
+    }
+
+    /// Files to download for `kind=duplex`; empty means legacy archive path.
+    pub fn duplex_files(&self) -> Vec<ComponentFile> {
+        if self.files.is_empty() {
+            Vec::new()
+        } else {
+            self.files.clone()
+        }
     }
     pub(crate) fn to_model_entry(&self) -> engine::ModelEntry {
         engine::ModelEntry {
@@ -207,7 +303,9 @@ pub fn device_info(app_data: &Path) -> DeviceInfo {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let model = sysctl_str("hw.model").map(|m| friendly_model_name(&m)).unwrap_or_default();
+    let model = sysctl_str("hw.model")
+        .map(|m| friendly_model_name(&m))
+        .unwrap_or_default();
     let ram_gb = parse_ram_gb(&sysctl_str("hw.memsize").unwrap_or_default()).unwrap_or(0.0);
     let macos = sysctl_str("kern.osproductversion")
         .unwrap_or_default()
@@ -345,8 +443,12 @@ fn statvfs_free_gb(_p: &Path) -> Option<f64> {
     None
 }
 
-fn sysctl_str(key: &str) -> Option<String> {
-    run_with_timeout("sysctl", &["-n", key], std::time::Duration::from_millis(2000))
+pub(crate) fn sysctl_str(key: &str) -> Option<String> {
+    run_with_timeout(
+        "sysctl",
+        &["-n", key],
+        std::time::Duration::from_millis(2000),
+    )
 }
 
 fn sysctl_u64(key: &str) -> Option<u64> {
@@ -375,7 +477,9 @@ pub fn run_with_timeout(cmd: &str, args: &[&str], timeout: std::time::Duration) 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let s = rx.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_default();
+                let s = rx
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .unwrap_or_default();
                 return if status.success() { Some(s) } else { None };
             }
             Ok(None) => {
@@ -461,7 +565,11 @@ pub fn recommend(device: &DeviceInfo, man: &PackManifest) -> Recommendation {
             if man.tiers.contains_key("standard") {
                 "standard".into()
             } else {
-                man.tiers.keys().next().cloned().unwrap_or_else(|| "lite".into())
+                man.tiers
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "lite".into())
             }
         });
 
@@ -504,7 +612,11 @@ pub fn recommend(device: &DeviceInfo, man: &PackManifest) -> Recommendation {
             .unwrap_or_else(|| want.clone())
     });
 
-    Recommendation { tier, components, reflex: reflex_out }
+    Recommendation {
+        tier,
+        components,
+        reflex: reflex_out,
+    }
 }
 
 // -------------------------------------------------------------------- install
@@ -551,6 +663,9 @@ pub fn target_path(comp: &Component, roots: &PackRoots) -> PathBuf {
         Kind::Reflex => &roots.engine_models,
         _ => &roots.models,
     };
+    if comp.kind == Kind::Duplex {
+        return roots.models.join("amphion").join(&comp.id);
+    }
     match &comp.dir {
         Some(dir) => base.join(dir),
         None => base.join(&comp.file),
@@ -568,6 +683,38 @@ pub fn is_installed(comp: &Component, roots: &PackRoots) -> bool {
 }
 
 pub fn is_installed_cached(comp: &Component, roots: &PackRoots, cache_file: &Path) -> bool {
+    if comp.kind == Kind::Duplex {
+        // Never accept an invented / placeholder runtime pack. The bundled
+        // `amphion-rt` has no artifact until its real sha256 + URL are pinned.
+        if comp.id == "amphion-rt"
+            && comp.files.is_empty()
+            && comp.url.is_empty()
+            && comp.sha256 == "0".repeat(64)
+        {
+            return false;
+        }
+        let base = target_path(comp, roots);
+        if !comp.files.is_empty() {
+            return comp.files.iter().all(|f| {
+                let p = base.join(&f.file);
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    return false;
+                };
+                if !meta.is_file() || meta.len() != f.size {
+                    return false;
+                }
+                verify_sha_cached(&p, &f.sha256, cache_file)
+            });
+        }
+        let p = base.join(if comp.file.is_empty() {
+            "runtime.tar.gz"
+        } else {
+            &comp.file
+        });
+        let _ = p; // legacy kind=duplex archive is checked by installed marker
+        let required = [base.join(".xenon-duplex-installed")];
+        return required.iter().all(|p| p.is_file());
+    }
     if comp.kind == Kind::Tts {
         let base = target_path(comp, roots);
         let required: &[&str] = if comp.id.contains("pocket") {
@@ -579,7 +726,9 @@ pub fn is_installed_cached(comp: &Component, roots: &PackRoots, cache_file: &Pat
     }
     let p = target_path(comp, roots);
     // cheap path: missing or wrong size → not installed, no hashing
-    let Ok(meta) = std::fs::metadata(&p) else { return false };
+    let Ok(meta) = std::fs::metadata(&p) else {
+        return false;
+    };
     if !meta.is_file() {
         return false;
     }
@@ -640,7 +789,9 @@ pub fn verify_sha_cached(path: &Path, expected: &str, cache_file: &Path) -> bool
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .to_string();
-    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
     let (size, mtime) = (meta.len(), mtime_secs(&meta));
     // load cache
     let mut map: std::collections::BTreeMap<String, VerifyCacheEntry> =
@@ -659,7 +810,14 @@ pub fn verify_sha_cached(path: &Path, expected: &str, cache_file: &Path) -> bool
             if !got.eq_ignore_ascii_case(expected) {
                 return false;
             }
-            map.insert(key, VerifyCacheEntry { size, mtime, sha256: got.to_ascii_lowercase() });
+            map.insert(
+                key,
+                VerifyCacheEntry {
+                    size,
+                    mtime,
+                    sha256: got.to_ascii_lowercase(),
+                },
+            );
             if let Some(parent) = cache_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -700,6 +858,26 @@ pub fn expand_selection(
         .get(tier)
         .ok_or_else(|| anyhow!("unknown tier '{tier}'"))?;
     Ok(t.components.clone())
+}
+
+fn validate_relative_file(file: &str, component: &str) -> Result<()> {
+    if file.trim().is_empty() {
+        bail!("component {component} has empty file name");
+    }
+    let p = Path::new(file);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        bail!("component {component} file {file:?} is not a safe relative path");
+    }
+    Ok(())
 }
 
 fn require_real_sha(sha: &str, what: &str) -> Result<()> {
@@ -788,7 +966,11 @@ pub fn tray_title(pct: u32) -> String {
 
 /// Menu-bar tooltip for a running install. Pure; tested.
 pub fn tray_tooltip(component: &str, done: u64, total: u64, eta_secs: Option<u64>) -> String {
-    let mut s = format!("Downloading local pack — {component} {} / {}", fmt_bytes(done), fmt_bytes(total));
+    let mut s = format!(
+        "Downloading local pack — {component} {} / {}",
+        fmt_bytes(done),
+        fmt_bytes(total)
+    );
     if let Some(e) = eta_secs {
         s.push_str(&format!(" · ETA {}", fmt_eta(e)));
     }
@@ -830,7 +1012,11 @@ pub fn fmt_eta(secs: u64) -> String {
     } else {
         let h = secs / 3600;
         let m = (secs % 3600) / 60;
-        if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
+        if m == 0 {
+            format!("{h} h")
+        } else {
+            format!("{h} h {m} min")
+        }
     }
 }
 
@@ -918,6 +1104,11 @@ pub async fn install_component(
             phase: phase.to_string(),
         });
     };
+
+    if comp.kind == Kind::Duplex {
+        return install_duplex(comp, roots, cancel, &emit_c).await;
+    }
+
     // Existing files with matching hash are adopted as installed. Hashing (on
     // a cache miss) runs off the async/UI thread via `spawn_blocking`.
     if comp.kind != Kind::Tts {
@@ -926,10 +1117,12 @@ pub async fn install_component(
         let expected = comp.sha256.clone();
         let size = comp.size;
 
-        // Cheap path: missing or wrong size → not installed, no hashing.
         let meta = std::fs::metadata(&p).ok();
         let present = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
-        let size_ok = meta.as_ref().map(|m| size == 0 || m.len() == size).unwrap_or(false);
+        let size_ok = meta
+            .as_ref()
+            .map(|m| size == 0 || m.len() == size)
+            .unwrap_or(false);
         if present && size_ok {
             match cache_lookup(&p, &expected, &cache_file) {
                 Some(true) => {
@@ -938,16 +1131,14 @@ pub async fn install_component(
                 }
                 Some(false) => { /* cached mismatch → corrupt, refetch below */ }
                 None => {
-                    // Cache miss: hash off the async/UI thread, emit "verifying".
                     emit_c(0, size, "verifying");
                     let p2 = p.clone();
                     let exp2 = expected.clone();
                     let cf2 = cache_file.clone();
-                    let ok = tokio::task::spawn_blocking(move || {
-                        verify_sha_cached(&p2, &exp2, &cf2)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    let ok =
+                        tokio::task::spawn_blocking(move || verify_sha_cached(&p2, &exp2, &cf2))
+                            .await
+                            .unwrap_or(false);
                     if ok {
                         emit_c(size, size, "done");
                         return Ok(());
@@ -989,6 +1180,135 @@ pub async fn install_component(
     }
     cancelled(cancel)?;
     emit_c(comp.size, comp.size, "done");
+    Ok(())
+}
+
+async fn install_duplex(
+    comp: &Component,
+    roots: &PackRoots,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    emit_c: &(dyn Fn(u64, u64, &str) + Send + Sync),
+) -> Result<()> {
+    // Fail closed before touching disk on placeholder / malformed checksums.
+    let already = {
+        let comp = comp.clone();
+        let roots = roots.clone();
+        let cache = verify_cache_path();
+        tokio::task::spawn_blocking(move || is_installed_cached(&comp, &roots, &cache))
+            .await
+            .unwrap_or(false)
+    };
+    if already {
+        let size = comp.download_size();
+        emit_c(size, size, "done");
+        return Ok(());
+    }
+
+    let total = comp.download_size();
+    let mut offset = 0u64;
+    emit_c(0, total, "download");
+    let dest_root = target_path(comp, roots);
+    std::fs::create_dir_all(&dest_root)?;
+
+    let files = comp.duplex_files();
+    if files.is_empty() {
+        // Legacy kind=duplex archive runtime pack. Keep the `.partial` →
+        // rename + verify guarantee; extraction is performed by the runtime
+        // pack builder, not the per-file model components.
+        require_real_sha(&comp.sha256, &comp.id)?;
+        if comp.url.is_empty() {
+            bail!("component {} has no url", comp.id);
+        }
+        let file_name = if comp.file.is_empty() {
+            "runtime.tar.gz"
+        } else {
+            &comp.file
+        };
+        let dest = dest_root.join(file_name);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut progress = |done: u64, _tot: u64| {
+            let total = if total > 0 { total } else { done };
+            emit_c(done, total, "download");
+        };
+        engine::download_verified_cancellable_partial(
+            &comp.url,
+            &dest,
+            Some(&comp.sha256),
+            &mut progress,
+            cancel,
+        )
+        .await?;
+        if let Some(archive_type) = comp.archive.as_deref() {
+            let work = dest_root.join(".extract.tmp");
+            let _ = std::fs::remove_dir_all(&work);
+            std::fs::create_dir_all(&work)?;
+            match archive_type {
+                "tar.gz" => engine::extract_tar_gz(&dest, &work)?,
+                "tar.bz2" => engine::extract_tar_bz2(&dest, &work)?,
+                other => bail!("unsupported archive type {other:?}"),
+            }
+            let src = find_single_top_dir(&work).unwrap_or_else(|| work.clone());
+            // Merge extracted runtime into `<id>/`, then remove the archive
+            // after all contents are safely in place.
+            copy_dir(&src, &dest_root)?;
+            let _ = std::fs::remove_dir_all(&work);
+            let _ = std::fs::remove_file(&dest);
+            std::fs::write(dest_root.join(".xenon-duplex-installed"), b"ok\n")?;
+        }
+    } else {
+        for f in &files {
+            cancelled(cancel)?;
+            validate_relative_file(&f.file, &comp.id)?;
+            require_real_sha(&f.sha256, &format!("{}:{}", comp.id, f.file))?;
+            if f.url.is_empty() {
+                bail!("component {} file {} has no url", comp.id, f.file);
+            }
+            let dest = dest_root.join(&f.file);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // Resume individual `<file>.partial` downloads; sha256 mismatch
+            // removes that `.partial`, never renames it into place.
+            let snapshot = offset;
+            let mut progress = |done_file: u64, _tot: u64| {
+                let total = if total > 0 {
+                    total
+                } else {
+                    snapshot + done_file
+                };
+                emit_c(
+                    (snapshot + done_file).min(total.max(snapshot + done_file)),
+                    total,
+                    "download",
+                );
+            };
+            if !(dest.is_file()
+                && std::fs::metadata(&dest)
+                    .map(|m| m.len() == f.size)
+                    .unwrap_or(false)
+                && verify_sha_cached(&dest, &f.sha256, &verify_cache_path()))
+            {
+                if dest.is_file() {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                engine::download_verified_cancellable_partial(
+                    &f.url,
+                    &dest,
+                    Some(&f.sha256),
+                    &mut progress,
+                    cancel,
+                )
+                .await?;
+            }
+            offset += f.size;
+            emit_c(offset, total, "download");
+        }
+    }
+    cancelled(cancel)?;
+    emit_c(total, total, "verify");
+    emit_c(total, total, "done");
     Ok(())
 }
 
@@ -1192,7 +1512,12 @@ pub fn apply_config_paths(
         match comp.kind {
             Kind::Stt => {
                 let t = models_root.join(&comp.file);
-                set_path(&mut cfg.whisper_model_path, &t, "whisper_model_path", file_exists);
+                set_path(
+                    &mut cfg.whisper_model_path,
+                    &t,
+                    "whisper_model_path",
+                    file_exists,
+                );
             }
             Kind::Wake => {
                 let t = models_root.join(&comp.file);
@@ -1216,6 +1541,7 @@ pub fn apply_config_paths(
                     cfg.reflex_model = model;
                 }
             }
+            Kind::Duplex => { /* AmphionLive component; no pipeline config rewrite */ }
         }
     }
 }
@@ -1297,7 +1623,11 @@ fn engine_update_available(man: &PackManifest, roots: &PackRoots) -> bool {
     }
 }
 
-fn component_info(comp: &Component, roots: &PackRoots, bundled: &PackManifest) -> PackComponentInfo {
+fn component_info(
+    comp: &Component,
+    roots: &PackRoots,
+    bundled: &PackManifest,
+) -> PackComponentInfo {
     PackComponentInfo {
         id: comp.id.clone(),
         kind: match comp.kind {
@@ -1306,10 +1636,11 @@ fn component_info(comp: &Component, roots: &PackRoots, bundled: &PackManifest) -
             Kind::Vad => "vad",
             Kind::Tts => "tts",
             Kind::Reflex => "reflex",
+            Kind::Duplex => "duplex",
         }
         .to_string(),
         name: comp.display_name().to_string(),
-        size: comp.size,
+        size: comp.download_size(),
         licence: comp.licence.clone(),
         licence_url: comp.licence_url.clone(),
         requires_accept: comp.requires_accept,
@@ -1483,7 +1814,10 @@ fn notify(message: &str) {
         osascript_str(message),
         osascript_str("Xenon")
     );
-    let _ = std::process::Command::new("osascript").arg("-e").arg(script).spawn();
+    let _ = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .spawn();
 }
 
 /// Quote a string for an AppleScript string literal.
@@ -1509,8 +1843,8 @@ async fn pack_install_run(
 
     let man = crate::pack_remote::effective_manifest();
     let roots = PackRoots::production();
-    let ids =
-        expand_selection(&man, args.tier.as_deref(), args.components.as_deref()).map_err(|e| e.to_string())?;
+    let ids = expand_selection(&man, args.tier.as_deref(), args.components.as_deref())
+        .map_err(|e| e.to_string())?;
 
     let cancel = mgr.cancelled_fn();
     let app2 = app.clone();
@@ -1564,18 +1898,33 @@ async fn pack_install_run(
 
     for id in &ids {
         if cancel() {
-            emit(Progress { component: id.clone(), done: 0, total: 0, phase: "cancelled".into() });
+            emit(Progress {
+                component: id.clone(),
+                done: 0,
+                total: 0,
+                phase: "cancelled".into(),
+            });
             return Err("cancelled".into());
         }
         if id == ENGINE_ID {
             match install_engine(&man, &roots, &cancel, &emit).await {
                 Ok(()) => {}
                 Err(e) if is_cancelled_err(&e) => {
-                    emit(Progress { component: id.clone(), done: 0, total: 0, phase: "cancelled".into() });
+                    emit(Progress {
+                        component: id.clone(),
+                        done: 0,
+                        total: 0,
+                        phase: "cancelled".into(),
+                    });
                     return Err("cancelled".into());
                 }
                 Err(e) => {
-                    emit(Progress { component: id.clone(), done: 0, total: 0, phase: "error".into() });
+                    emit(Progress {
+                        component: id.clone(),
+                        done: 0,
+                        total: 0,
+                        phase: "error".into(),
+                    });
                     return Err(format!("{id}: {e}"));
                 }
             }
@@ -1592,19 +1941,28 @@ async fn pack_install_run(
             if !ok {
                 return Err(format!(
                     "licence {} must be accepted before downloading {}",
-                    comp.licence,
-                    comp.name
+                    comp.licence, comp.name
                 ));
             }
         }
         match install_component(&comp, &roots, &cancel, &emit).await {
             Ok(()) => installed.push(comp),
             Err(e) if is_cancelled_err(&e) => {
-                emit(Progress { component: id.clone(), done: 0, total: 0, phase: "cancelled".into() });
+                emit(Progress {
+                    component: id.clone(),
+                    done: 0,
+                    total: 0,
+                    phase: "cancelled".into(),
+                });
                 return Err("cancelled".into());
             }
             Err(e) => {
-                emit(Progress { component: id.clone(), done: 0, total: 0, phase: "error".into() });
+                emit(Progress {
+                    component: id.clone(),
+                    done: 0,
+                    total: 0,
+                    phase: "error".into(),
+                });
                 return Err(format!("{id}: {e}"));
             }
         }
@@ -1626,7 +1984,12 @@ async fn pack_install_run(
         let _ = w.save();
     }
 
-    emit(Progress { component: "pack".into(), done: 1, total: 1, phase: "done".into() });
+    emit(Progress {
+        component: "pack".into(),
+        done: 1,
+        total: 1,
+        phase: "done".into(),
+    });
     Ok(())
 }
 
@@ -1642,8 +2005,13 @@ async fn install_engine(
     let tag = man.engine.tag.clone();
     let engine_dir = roots.engines.join(&tag);
     if engine::find_bin(&engine_dir).is_some() {
-        emit(Progress { component: ENGINE_ID.into(), done: 1, total: 1, phase: "done".into() });
-        return Ok(())
+        emit(Progress {
+            component: ENGINE_ID.into(),
+            done: 1,
+            total: 1,
+            phase: "done".into(),
+        });
+        return Ok(());
     }
     let asset = man
         .engine
@@ -1652,15 +2020,28 @@ async fn install_engine(
         .ok_or_else(|| anyhow!("no engine asset for arch {arch}"))?;
     require_real_sha(&asset.sha256, "engine pack")?;
     std::fs::create_dir_all(&engine_dir)?;
-    let pack_path = roots.engines.join(format!("xenon-engine-{tag}-{arch}.tar.gz"));
+    let pack_path = roots
+        .engines
+        .join(format!("xenon-engine-{tag}-{arch}.tar.gz"));
     let id = ENGINE_ID.to_string();
     let emit_c = |done: u64, total: u64, phase: &str| {
-        emit(Progress { component: id.clone(), done, total, phase: phase.to_string() });
+        emit(Progress {
+            component: id.clone(),
+            done,
+            total,
+            phase: phase.to_string(),
+        });
     };
     emit_c(0, 0, "download");
     let mut progress = |done: u64, tot: u64| emit_c(done, tot, "download");
-    engine::download_verified_cancellable(&asset.url, &pack_path, Some(&asset.sha256), &mut progress, cancel)
-        .await?;
+    engine::download_verified_cancellable(
+        &asset.url,
+        &pack_path,
+        Some(&asset.sha256),
+        &mut progress,
+        cancel,
+    )
+    .await?;
     cancelled(cancel)?;
     emit_c(1, 1, "extract");
     engine::extract_tar_gz(&pack_path, &engine_dir)?;
@@ -1802,28 +2183,66 @@ mod tests {
     fn recommend_reflex_override_swaps_component() {
         let man = bundled_manifest();
         let r = recommend(&dev("x86_64", "x86-avx", 64.0, 400.0), &man);
-        assert!(r.components.contains(&"reflex-lfm3-1.7b".to_string()), "{r:?}");
-        assert!(!r.components.contains(&"reflex-qwen3-0.6b".to_string()), "{r:?}");
+        assert!(
+            r.components.contains(&"reflex-lfm3-1.7b".to_string()),
+            "{r:?}"
+        );
+        assert!(
+            !r.components.contains(&"reflex-qwen3-0.6b".to_string()),
+            "{r:?}"
+        );
     }
 
     #[test]
     fn manifest_is_complete_and_real() {
         let man = bundled_manifest();
         assert_eq!(man.schema, 2);
-        assert_eq!(man.serial, 3);
+        assert_eq!(man.serial, 4);
         assert!(!man.engine.tag.is_empty());
         assert!(man.engine.assets.contains_key("arm64"));
         assert!(man.engine.assets.contains_key("x86_64"));
+        assert_eq!(man.components.len(), 13);
         for a in man.engine.assets.values() {
             assert!(a.url.starts_with("https://"), "{}", a.url);
             assert_eq!(a.sha256.len(), 64, "{}", a.sha256);
         }
         for c in &man.components {
+            // Bundled `amphion-rt` is an explicit placeholder: runtime-pack
+            // artifact + sha256 + size unknown; no invented hashes.
+            if c.id == "amphion-rt" {
+                assert_eq!(c.kind, Kind::Duplex, "{}", c.id);
+                assert_eq!(c.sha256, "0".repeat(64), "{}", c.id);
+                assert!(c.file.is_empty(), "{}", c.id);
+                assert!(c.url.is_empty(), "{}", c.id);
+                assert_eq!(c.size, 0, "{}", c.id);
+                assert!(c.files.is_empty(), "{}", c.id);
+                c.validate().unwrap();
+                continue;
+            }
+            assert!(!c.licence.is_empty(), "{}", c.id);
+            if c.kind == Kind::Duplex && !c.files.is_empty() {
+                // Per-file downloads: top-level file/url/sha256 need not be set.
+                assert!(!c.files.is_empty(), "{}", c.id);
+                for f in &c.files {
+                    assert!(!f.file.is_empty(), "{}:{}", c.id, f.file);
+                    assert!(f.url.starts_with("https://"), "{}:{}", c.id, f.url);
+                    assert_eq!(f.sha256.len(), 64, "{}:{}", c.id, f.file);
+                    assert!(
+                        f.sha256.chars().all(|x| x.is_ascii_hexdigit()),
+                        "{}:{}",
+                        c.id,
+                        f.file
+                    );
+                    assert!(f.size > 0, "{}:{}", c.id, f.file);
+                }
+                c.validate().unwrap();
+                continue;
+            }
             assert!(c.url.starts_with("https://"), "{}", c.id);
             assert_eq!(c.sha256.len(), 64, "{}", c.id);
             assert!(c.sha256.chars().all(|x| x.is_ascii_hexdigit()), "{}", c.id);
-            assert!(!c.licence.is_empty(), "{}", c.id);
             assert!(!c.file.is_empty(), "{}", c.id);
+            c.validate().unwrap();
         }
         // every tier references known components
         for (name, t) in &man.tiers {
@@ -1836,14 +2255,23 @@ mod tests {
         }
         // bundled voice hashes cross-checked against HF LFS oids
         let vad = find_component(&man, "vad-silero-v6.2.0").unwrap();
-        assert_eq!(vad.sha256, "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987");
+        assert_eq!(
+            vad.sha256,
+            "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
+        );
         assert_eq!(vad.size, 885098);
         let stt = find_component(&man, "stt-whisper-base-en").unwrap();
-        assert_eq!(stt.sha256, "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002");
+        assert_eq!(
+            stt.sha256,
+            "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
+        );
         assert_eq!(stt.size, 147964211);
         let tts = find_component(&man, "tts-kokoro-multi-v1_0").unwrap();
         assert_eq!(tts.dir.as_deref(), Some("kokoro-multi-lang-v1_0"));
-        assert_eq!(tts.sha256, "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4");
+        assert_eq!(
+            tts.sha256,
+            "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4"
+        );
     }
 
     #[test]
@@ -1865,11 +2293,26 @@ mod tests {
         // empty → apply
         assert!(path_applies("", &defaults, target, &exists));
         // default value → apply
-        assert!(path_applies("/default/ggml-base.en.bin", &defaults, target, &exists));
+        assert!(path_applies(
+            "/default/ggml-base.en.bin",
+            &defaults,
+            target,
+            &exists
+        ));
         // target already → apply (no-op)
-        assert!(path_applies("/pack/ggml-base.en.bin", &defaults, target, &exists));
+        assert!(path_applies(
+            "/pack/ggml-base.en.bin",
+            &defaults,
+            target,
+            &exists
+        ));
         // customised existing file → never
-        assert!(!path_applies("/custom/model.bin", &defaults, target, &exists));
+        assert!(!path_applies(
+            "/custom/model.bin",
+            &defaults,
+            target,
+            &exists
+        ));
     }
 
     #[test]
@@ -1877,7 +2320,12 @@ mod tests {
         let target = Path::new("/pack/ggml-base.en.bin");
         let defaults: Vec<String> = vec![];
         // customised path whose file is missing → apply
-        assert!(path_applies("/custom/missing.bin", &defaults, target, &|_| false));
+        assert!(path_applies(
+            "/custom/missing.bin",
+            &defaults,
+            target,
+            &|_| false
+        ));
     }
 
     fn comp(id: &str, kind: Kind, file: &str) -> Component {
@@ -1889,6 +2337,7 @@ mod tests {
             url: String::new(),
             sha256: "0".repeat(64),
             size: 0,
+            files: Vec::new(),
             licence: String::new(),
             licence_url: String::new(),
             requires_accept: false,
@@ -1922,8 +2371,15 @@ mod tests {
             ..Default::default()
         };
         apply_config_paths(&mut cfg, &[&stt, &vad], &roots.models, &exists);
-        assert_eq!(cfg.whisper_model_path, roots.models.join(&stt.file).to_string_lossy());
-        assert_eq!(cfg.vad_model_path, custom.to_string_lossy(), "customised path kept");
+        assert_eq!(
+            cfg.whisper_model_path,
+            roots.models.join(&stt.file).to_string_lossy()
+        );
+        assert_eq!(
+            cfg.vad_model_path,
+            custom.to_string_lossy(),
+            "customised path kept"
+        );
 
         // missing current file → rewritten
         let mut cfg2 = XenonConfig {
@@ -1931,7 +2387,10 @@ mod tests {
             ..Default::default()
         };
         apply_config_paths(&mut cfg2, &[&stt], &roots.models, &exists);
-        assert_eq!(cfg2.whisper_model_path, roots.models.join(&stt.file).to_string_lossy());
+        assert_eq!(
+            cfg2.whisper_model_path,
+            roots.models.join(&stt.file).to_string_lossy()
+        );
 
         // reflex id
         let mut lfm = comp("reflex-lfm3-1.7b", Kind::Reflex, "LFM3-1.7B-Q4_K_M.gguf");
@@ -2045,8 +2504,13 @@ mod tests {
         let phases = std::sync::Mutex::new(Vec::new());
         let cancel = || false;
         let emit = |p: Progress| phases.lock().unwrap().push(p.phase.clone());
-        install_component(&c, &roots, &cancel, &emit).await.expect("adopt");
-        assert_eq!(*phases.lock().unwrap(), vec!["verifying".to_string(), "done".to_string()]);
+        install_component(&c, &roots, &cancel, &emit)
+            .await
+            .expect("adopt");
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec!["verifying".to_string(), "done".to_string()]
+        );
         assert_eq!(std::fs::read(target_path(&c, &roots)).unwrap(), body);
 
         // remove deletes only this component
@@ -2067,7 +2531,9 @@ mod tests {
         c.sha256 = "TODO".into();
         let cancel = || false;
         let emit = |_p: Progress| {};
-        let err = install_component(&c, &roots, &cancel, &emit).await.unwrap_err();
+        let err = install_component(&c, &roots, &cancel, &emit)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("checksum missing"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2141,7 +2607,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let roots = PackRoots::temp(&dir);
         std::fs::create_dir_all(&roots.models).unwrap();
-        let mut c = comp("tts-kokoro-multi-v1_0", Kind::Tts, "kokoro-multi-lang-v1_0.tar.bz2");
+        let mut c = comp(
+            "tts-kokoro-multi-v1_0",
+            Kind::Tts,
+            "kokoro-multi-lang-v1_0.tar.bz2",
+        );
         c.dir = Some("kokoro-multi-lang-v1_0".into());
         c.archive = Some("tar.bz2".into());
         let final_dir = target_path(&c, &roots);
@@ -2149,7 +2619,10 @@ mod tests {
         // partial final dir (only one required file) → not installed
         std::fs::create_dir_all(&final_dir).unwrap();
         std::fs::write(final_dir.join("model.onnx"), b"x").unwrap();
-        assert!(!is_installed(&c, &roots), "partial dir must not count as installed");
+        assert!(
+            !is_installed(&c, &roots),
+            "partial dir must not count as installed"
+        );
 
         // leftover hidden temp dir from a crashed extraction → not installed
         let _ = std::fs::remove_dir_all(&final_dir);
@@ -2179,7 +2652,9 @@ mod tests {
         let vad = find_component(&man, "vad-silero-v6.2.0").unwrap();
         let cancel = || false;
         let emit = |p: Progress| eprintln!("progress: {p:?}");
-        install_component(vad, &roots, &cancel, &emit).await.expect("live VAD install");
+        install_component(vad, &roots, &cancel, &emit)
+            .await
+            .expect("live VAD install");
         assert!(is_installed(vad, &roots));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2189,7 +2664,12 @@ mod tray_tests {
     use super::*;
 
     fn p(component: &str, done: u64, total: u64, phase: &str) -> Progress {
-        Progress { component: component.into(), done, total, phase: phase.into() }
+        Progress {
+            component: component.into(),
+            done,
+            total,
+            phase: phase.into(),
+        }
     }
 
     #[test]
@@ -2249,14 +2729,22 @@ mod tray_tests {
     fn tray_text_formatting() {
         assert_eq!(tray_title(42), "↓ 42%");
         assert_eq!(
-            tray_tooltip("Fast brain", 120 * 1024 * 1024, 1100 * 1024 * 1024, Some(240)),
+            tray_tooltip(
+                "Fast brain",
+                120 * 1024 * 1024,
+                1100 * 1024 * 1024,
+                Some(240)
+            ),
             "Downloading local pack — Fast brain 120 MB / 1.1 GB · ETA 4 min"
         );
         assert_eq!(
             tray_tooltip("VAD", 0, 2 * 1024 * 1024, None),
             "Downloading local pack — VAD 0 B / 2.0 MB"
         );
-        assert_eq!(tray_status_line(42, Some(240)), "Local pack: downloading 42% — ETA 4 min");
+        assert_eq!(
+            tray_status_line(42, Some(240)),
+            "Local pack: downloading 42% — ETA 4 min"
+        );
         assert_eq!(tray_status_line(7, None), "Local pack: downloading 7%");
     }
 }

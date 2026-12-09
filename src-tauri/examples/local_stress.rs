@@ -22,60 +22,62 @@
 
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/events.rs"]
-mod events;
-#[path = "../src/screenshot.rs"]
-mod screenshot;
-#[path = "../src/provider.rs"]
-mod provider;
-#[path = "../src/voice.rs"]
-mod voice;
-#[path = "../src/intent.rs"]
-mod intent;
-#[path = "../src/reflex.rs"]
-mod reflex;
-#[path = "../src/tools.rs"]
-mod tools;
-#[path = "../src/config.rs"]
-mod config;
-#[path = "../src/hub.rs"]
-mod hub;
-#[path = "../src/mcp.rs"]
-mod mcp;
 #[path = "../src/agent.rs"]
 mod agent;
-#[path = "../src/presets.rs"]
-mod presets;
-#[path = "../src/audio_dsp.rs"]
-mod audio_dsp;
-#[path = "../src/pack.rs"]
-mod pack;
-#[path = "../src/engine.rs"]
-mod engine;
-#[path = "../src/grounding.rs"]
-mod grounding;
-#[path = "../src/browser.rs"]
-mod browser;
-#[path = "../src/mail.rs"]
-mod mail;
-#[path = "../src/webtools.rs"]
-mod webtools;
-#[path = "../src/scripts.rs"]
-mod scripts;
-#[path = "../src/duplex.rs"]
-mod duplex;
-#[path = "../src/tts.rs"]
-mod tts;
+#[path = "../src/amphion.rs"]
+mod amphion;
 #[path = "../src/audio.rs"]
 mod audio;
-#[path = "../src/permissions.rs"]
-mod permissions;
+#[path = "../src/audio_dsp.rs"]
+mod audio_dsp;
+#[path = "../src/browser.rs"]
+mod browser;
+#[path = "../src/config.rs"]
+mod config;
 #[path = "../src/cursor.rs"]
 mod cursor;
+#[path = "../src/duplex.rs"]
+mod duplex;
+#[path = "../src/engine.rs"]
+mod engine;
+#[path = "../src/events.rs"]
+mod events;
+#[path = "../src/grounding.rs"]
+mod grounding;
+#[path = "../src/hub.rs"]
+mod hub;
+#[path = "../src/intent.rs"]
+mod intent;
+#[path = "../src/mail.rs"]
+mod mail;
+#[path = "../src/mcp.rs"]
+mod mcp;
+#[path = "../src/pack.rs"]
+mod pack;
+#[path = "../src/permissions.rs"]
+mod permissions;
+#[path = "../src/presets.rs"]
+mod presets;
+#[path = "../src/provider.rs"]
+mod provider;
+#[path = "../src/reflex.rs"]
+mod reflex;
+#[path = "../src/screenshot.rs"]
+mod screenshot;
+#[path = "../src/scripts.rs"]
+mod scripts;
+#[path = "../src/tools.rs"]
+mod tools;
+#[path = "../src/tts.rs"]
+mod tts;
+#[path = "../src/voice.rs"]
+mod voice;
+#[path = "../src/webtools.rs"]
+mod webtools;
 
+pub use xenon_lib::mcp_mock;
 pub use xenon_lib::vpio;
 pub use xenon_lib::vpio_out;
-pub use xenon_lib::mcp_mock;
 
 mod pack_remote {
     pub fn effective_manifest() -> crate::pack::PackManifest {
@@ -96,9 +98,25 @@ mod ui {
 mod runtime {
     /// Only named in `voice.rs`/`pack.rs` command bodies we never call.
     pub struct Runtime;
+    pub async fn build_agent_async(
+        _cfg: &crate::config::XenonConfig,
+        _app: Option<tauri::AppHandle>,
+        _abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::agent::Agent {
+        unimplemented!("harness never starts AmphionLive")
+    }
     impl Runtime {
-        pub fn preview_system(&self, _voice: &str, _text: &str) -> anyhow::Result<()> { Ok(()) }
-        pub fn preview_neural(&self, _text: &str, _speaker: Option<u32>, _speed: Option<f32>) -> anyhow::Result<()> { Ok(()) }
+        pub fn preview_system(&self, _voice: &str, _text: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        pub fn preview_neural(
+            &self,
+            _text: &str,
+            _speaker: Option<u32>,
+            _speed: Option<f32>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
         pub fn tts_handle(&self) -> std::sync::Arc<crate::tts::Tts> {
             unimplemented!("harness never installs packs")
         }
@@ -233,7 +251,7 @@ struct Stats {
     t0_hits: usize,
     t0_total: usize,
     t1_correct: usize,
-    t1_total: usize, // reflex turns (non-T0)
+    t1_total: usize,  // reflex turns (non-T0)
     t1_scored: usize, // T1 turns with an expected tool
     t1_tools: Vec<String>,
     wake_hits: usize,
@@ -470,7 +488,10 @@ impl Ctx {
 
 /// Lock the VAD, run segmentation, return owned (start,end) sample indices.
 fn vad_segments(ctx: &Ctx, samples: &[f32]) -> Vec<(usize, usize)> {
-    let segs = ctx.vad().segments_from_samples(WhisperVadParams::new(), samples).ok();
+    let segs = ctx
+        .vad()
+        .segments_from_samples(WhisperVadParams::new(), samples)
+        .ok();
     let mut out = Vec::new();
     if let Some(segs) = segs {
         for seg in segs {
@@ -555,7 +576,9 @@ async fn round_trip(ctx: &Ctx, samples: &[f32], text: &str, expected_tool: &str)
             drop(cfg);
             let (tool, dec) = match &decision {
                 reflex::Decision::Accept(c) => (c.name.clone(), "accept".to_string()),
-                reflex::Decision::Escalate(r) => (String::new(), format!("escalate:{}", r.as_str())),
+                reflex::Decision::Escalate(r) => {
+                    (String::new(), format!("escalate:{}", r.as_str()))
+                }
             };
             {
                 let mut s = ctx.stats.lock().unwrap();
@@ -573,7 +596,11 @@ async fn round_trip(ctx: &Ctx, samples: &[f32], text: &str, expected_tool: &str)
                 accepted_tool = Some(call.name);
             }
         } else {
-            ctx.stats.lock().unwrap().t1_tools.push(format!("{transcript} => <no response>"));
+            ctx.stats
+                .lock()
+                .unwrap()
+                .t1_tools
+                .push(format!("{transcript} => <no response>"));
         }
     }
 
@@ -787,7 +814,13 @@ async fn main() -> anyhow::Result<()> {
     // --- report ---
     let total_secs = started.elapsed().as_secs_f64();
     let rss = rss_samples.lock().unwrap().clone();
-    let report = build_report(&stats.lock().unwrap(), &rss, cold_start, warmup_ms, total_secs);
+    let report = build_report(
+        &stats.lock().unwrap(),
+        &rss,
+        cold_start,
+        warmup_ms,
+        total_secs,
+    );
     write_outputs(&out, &report)?;
 
     eprintln!("\n{}", report.markdown);
@@ -802,7 +835,11 @@ async fn main() -> anyhow::Result<()> {
 /// Wait for a *fresh* Running (ready counter > base). The ready counter ticks
 /// on every start/restart, so this cannot mistake the pre-kill Running state
 /// for a recovery.
-async fn wait_ready(mgr: &engine::EngineManager, base: u64, timeout: Duration) -> anyhow::Result<()> {
+async fn wait_ready(
+    mgr: &engine::EngineManager,
+    base: u64,
+    timeout: Duration,
+) -> anyhow::Result<()> {
     let mut rx = mgr.ready_rx();
     let deadline = Instant::now() + timeout;
     loop {
@@ -811,7 +848,10 @@ async fn wait_ready(mgr: &engine::EngineManager, base: u64, timeout: Duration) -
             return Ok(());
         }
         if Instant::now() > deadline {
-            anyhow::bail!("engine ready counter did not advance past {base}: {:?}", mgr.status());
+            anyhow::bail!(
+                "engine ready counter did not advance past {base}: {:?}",
+                mgr.status()
+            );
         }
         // Enforce the deadline even while waiting for the next ready tick: a
         // sidecar that never becomes ready would otherwise block forever.
@@ -977,11 +1017,17 @@ async fn run_supervision(mgr: &engine::EngineManager, ctx: &Ctx) {
         .status();
 
     let t0 = Instant::now();
-    let recovered = wait_ready(mgr, base, Duration::from_secs(180)).await.is_ok();
+    let recovered = wait_ready(mgr, base, Duration::from_secs(180))
+        .await
+        .is_ok();
     let recovery = t0.elapsed();
     if recovered {
         eprintln!("supervision: recovered in {:.1} s", recovery.as_secs_f64());
-        ctx.stats.lock().unwrap().restarts.push(recovery.as_secs_f64());
+        ctx.stats
+            .lock()
+            .unwrap()
+            .restarts
+            .push(recovery.as_secs_f64());
     } else {
         eprintln!("supervision: did NOT recover within 180 s");
         ctx.stats.lock().unwrap().errors += 1;
@@ -995,7 +1041,9 @@ async fn run_supervision(mgr: &engine::EngineManager, ctx: &Ctx) {
     let base = *mgr.ready_rx().borrow_and_update();
     let t_cold = Instant::now();
     let _ = mgr.start().await;
-    let cold = wait_ready(mgr, base, Duration::from_secs(180)).await.is_ok();
+    let cold = wait_ready(mgr, base, Duration::from_secs(180))
+        .await
+        .is_ok();
     let cold_restart = t_cold.elapsed();
     eprintln!(
         "supervision: idle-stop {:.2} s, cold restart {:.1} s (ok={cold})",
@@ -1003,7 +1051,11 @@ async fn run_supervision(mgr: &engine::EngineManager, ctx: &Ctx) {
         cold_restart.as_secs_f64()
     );
     if cold {
-        ctx.stats.lock().unwrap().restarts.push(cold_restart.as_secs_f64());
+        ctx.stats
+            .lock()
+            .unwrap()
+            .restarts
+            .push(cold_restart.as_secs_f64());
     } else {
         ctx.stats.lock().unwrap().errors += 1;
     }
@@ -1085,7 +1137,11 @@ fn build_report(
 
     let (rss_start, rss_peak, rss_end, growth_pct, cpu_avg) = match (rss.first(), rss.last()) {
         (Some(a), Some(b)) => {
-            let peak = rss.iter().map(|s| s.self_kb + s.engine_kb).max().unwrap_or(0);
+            let peak = rss
+                .iter()
+                .map(|s| s.self_kb + s.engine_kb)
+                .max()
+                .unwrap_or(0);
             let start = a.self_kb + a.engine_kb;
             let end = b.self_kb + b.engine_kb;
             let growth = if start == 0 {
@@ -1131,12 +1187,30 @@ fn build_report(
          | T1 reflex | {:.1} | {:.1} | {:.1} | {} |\n\
          | Kokoro synth (first chunk) | {:.1} | {:.1} | {:.1} | {} |\n\
          | End-of-speech -> first audio | {:.1} | {:.1} | {:.1} | {} |\n",
-        stats.vad.p50(), stats.vad.p95(), stats.vad.max(), stats.vad.samples.len(),
-        stats.stt.p50(), stats.stt.p95(), stats.stt.max(), stats.stt.samples.len(),
-        stats.t0.p50(), stats.t0.p95(), stats.t0.max(), stats.t0.samples.len(),
-        stats.t1.p50(), stats.t1.p95(), stats.t1.max(), stats.t1.samples.len(),
-        stats.tts_first.p50(), stats.tts_first.p95(), stats.tts_first.max(), stats.tts_first.samples.len(),
-        stats.eos_first_audio.p50(), stats.eos_first_audio.p95(), stats.eos_first_audio.max(), stats.eos_first_audio.samples.len(),
+        stats.vad.p50(),
+        stats.vad.p95(),
+        stats.vad.max(),
+        stats.vad.samples.len(),
+        stats.stt.p50(),
+        stats.stt.p95(),
+        stats.stt.max(),
+        stats.stt.samples.len(),
+        stats.t0.p50(),
+        stats.t0.p95(),
+        stats.t0.max(),
+        stats.t0.samples.len(),
+        stats.t1.p50(),
+        stats.t1.p95(),
+        stats.t1.max(),
+        stats.t1.samples.len(),
+        stats.tts_first.p50(),
+        stats.tts_first.p95(),
+        stats.tts_first.max(),
+        stats.tts_first.samples.len(),
+        stats.eos_first_audio.p50(),
+        stats.eos_first_audio.p95(),
+        stats.eos_first_audio.max(),
+        stats.eos_first_audio.samples.len(),
     ));
     md.push_str(&format!(
         "\nAccuracies: WER {:.3} · T0 {:.1}% · T1 tool {:.1}% ({} scored / {} reflex) · wake {:.1}%\n",
@@ -1176,7 +1250,11 @@ fn build_report(
         if panics_ok { "PASS" } else { "FAIL" },
     ));
 
-    Report { markdown: md, pass, t1_tools: stats.t1_tools.clone() }
+    Report {
+        markdown: md,
+        pass,
+        t1_tools: stats.t1_tools.clone(),
+    }
 }
 
 fn write_outputs(out: &Path, report: &Report) -> anyhow::Result<()> {

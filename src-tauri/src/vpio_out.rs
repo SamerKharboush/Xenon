@@ -119,6 +119,8 @@ struct RingSinkShared {
     flush_gen: AtomicU64,
     /// Generation last handled by the consumer.
     seen_gen: AtomicU64,
+    /// Samples rejected because the ring was full (producer overruns).
+    overruns: AtomicU64,
 }
 
 impl RingSink {
@@ -132,6 +134,7 @@ impl RingSink {
             channels,
             flush_gen: AtomicU64::new(0),
             seen_gen: AtomicU64::new(0),
+            overruns: AtomicU64::new(0),
         });
         (
             RingSinkTx { producer: Mutex::new(producer), inner: inner.clone() },
@@ -171,6 +174,12 @@ impl SharedRingSink {
         self.tx.flush();
     }
 
+    /// Samples rejected because the ring was full since construction.
+    #[allow(dead_code)]
+    pub fn overruns(&self) -> u64 {
+        self.tx.overruns()
+    }
+
     pub fn rate(&self) -> u32 {
         self.tx.rate()
     }
@@ -192,16 +201,26 @@ pub struct RingSinkTx {
 }
 
 impl RingSinkTx {
-    /// Push as much as fits; returns count pushed.
+    /// Push as much as fits; returns count pushed. Rejected samples are
+    /// counted as producer overruns.
     pub fn push(&self, samples: &[f32]) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
         let mut p = self.producer.lock().unwrap();
         let avail = p.slots();
         let n = samples.len().min(avail);
-        if n == 0 {
-            return 0;
+        let pushed = if n == 0 {
+            0
+        } else {
+            p.push_partial_slice(&samples[..n]).0.len()
+        };
+        if pushed < samples.len() {
+            self.inner
+                .overruns
+                .fetch_add((samples.len() - pushed) as u64, Ordering::Release);
         }
-        let (pushed, _rest) = p.push_partial_slice(&samples[..n]);
-        pushed.len()
+        pushed
     }
 
     /// Barge-in stop (any thread): bump flush generation. Only atomics are
@@ -209,6 +228,12 @@ impl RingSinkTx {
     /// stops pushing via the caller's stop flag.
     pub fn flush(&self) {
         self.inner.flush_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Samples rejected because the ring was full since construction.
+    #[allow(dead_code)]
+    pub fn overruns(&self) -> u64 {
+        self.inner.overruns.load(Ordering::Acquire)
     }
 
     pub fn rate(&self) -> u32 {

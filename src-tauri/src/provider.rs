@@ -212,6 +212,12 @@ pub struct ChatChunk {
 
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// Whether this provider has any backing profile. Empty `FallbackProvider`
+    /// instances exist in tests / restricted runtimes and cannot escalate.
+    fn has_providers(&self) -> bool {
+        true
+    }
+
     /// Streams a chat completion. When `req.tools` is set, tool calls are
     /// delivered as complete `ToolCall`s in the final chunk.
     async fn chat_stream(&self, req: ChatRequest) -> Result<ChatStream>;
@@ -920,6 +926,10 @@ impl FallbackProvider {
 
 #[async_trait]
 impl Provider for FallbackProvider {
+    fn has_providers(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
     async fn chat_stream(&self, req: ChatRequest) -> Result<ChatStream> {
         // Each attempt clones the request; only the profile that accepts it
         // consumes it. Streaming failures mid-stream are not retried (the

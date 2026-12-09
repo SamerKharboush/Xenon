@@ -1,0 +1,12 @@
+mlx
+mlx-lm
+mlx-audio
+numpy
+scipy
+safetensors
+soundfile
+transformers
+huggingface_hub
+fastapi
+uvicorn
+websockets

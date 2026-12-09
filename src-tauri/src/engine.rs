@@ -963,11 +963,36 @@ pub(crate) async fn download_verified_cancellable(
     progress: &mut (dyn FnMut(u64, u64) + Send),
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<()> {
+    download_verified_cancellable_with_partial(url, dest, expected, progress, cancel, ".part").await
+}
+
+/// Same verified atomic download as [`download_verified_cancellable`], with a
+/// per-file partial suffix. `kind=duplex` uses `.partial`; other packs retain
+/// `.part`. The `.partial`/`.part` is renamed only after SHA-256 verifies.
+pub(crate) async fn download_verified_cancellable_partial(
+    url: &str,
+    dest: &Path,
+    expected: Option<&str>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<()> {
+    download_verified_cancellable_with_partial(url, dest, expected, progress, cancel, ".partial")
+        .await
+}
+
+async fn download_verified_cancellable_with_partial(
+    url: &str,
+    dest: &Path,
+    expected: Option<&str>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    partial_suffix: &str,
+) -> Result<()> {
     use futures_util::StreamExt;
     use std::io::{Seek, SeekFrom, Write};
 
     let mut part = dest.as_os_str().to_os_string();
-    part.push(".part");
+    part.push(partial_suffix);
     let part = PathBuf::from(part);
 
     let mut file = std::fs::OpenOptions::new()
