@@ -76,7 +76,7 @@ AMPHIONLIVE_REV                   pinned commit
   `scripts/amphion-runtime/requirements.in` → `requirements.lock`
 - `uv pip install --require-hashes -r requirements.lock`
 - `pip check`
-- `UV_MACOS_VERSION=14`; `.github/workflows/amphion-runtime.yml` on `macos-14`
+- `UV_MACOS_VERSION=14`; `.github/workflows/amphion-runtime.yml` on `macos-15`
 - `mx.default_device`, `mlx`, `mlx-lm`, `mlx-audio`, `mac/run_wav.py`
 - packed + relocated clean-environment verification, not only source checkout
 - license scan preserves `LICENSE*`, `NOTICE*`, `LICENCE*`, `LICENSES/`,
@@ -118,6 +118,6 @@ amphion_live_real_pack_smoke -- --ignored`; Apple Silicon + full packs; verify
   `tokio-tungstenite`; runtime Python packages live only in optional `amphion-rt`.
 - Release docs `RELEASING.md`, `THIRD_PARTY_NOTICES.md`, this ADR,
   `docs/stress-report.md`. Publishing `amphion-rt`, pinned URL + sha256, size,
-  generated `requirements.lock`, arm64 `macos-14` CI, relocation, `pip check`,
+  generated `requirements.lock`, arm64 `macos-15` CI, relocation, `pip check`,
   `mx.default_device`, license scan, shellcheck, real Apple Silicon smoke are
   pending user action / verification.

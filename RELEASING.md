@@ -14,7 +14,7 @@ alter pinned `amphion-*`. `amphion-rt` in repo is placeholder only:
 `TODO(FINAL REPORT): placeholder sha256 (64 zeros); real runtime-pack artifact,
 sha256, file, url, size not yet published. No invented hashes.`; cannot install.
 
-Build real `amphion-rt` on `macos-14` arm64 with
+Build real `amphion-rt` on `macos-15` arm64 with
 `scripts/build-amphion-runtime.sh`. Required pinned `python-build-standalone`
 URL + sha256 env `PYTHON_BUILD_STANDALONE_URL` /
 `PYTHON_BUILD_STANDALONE_SHA256`; optional `PYTHON_BUILD_STANDALONE_RELEASE`,

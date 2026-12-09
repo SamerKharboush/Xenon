@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       UV_MACOS_VERSION: "14"
       AMPHIONLIVE_REPO_URL: "https://github.com/AmphionTeam/AmphionLive.git"
