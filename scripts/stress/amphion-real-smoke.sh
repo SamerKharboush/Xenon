@@ -71,6 +71,9 @@ if ! tar -xzf "$ARTIFACT" -C "$PACK_DIR"; then
 fi
 RUNTIME_ROOT="$(find "$PACK_DIR" -maxdepth 2 -type d -name site-packages -print -quit | xargs dirname)"
 PYTHON="$RUNTIME_ROOT/python/bin/python3"
+# Same environment the app uses when it spawns the server (amphion.rs).
+unset PYTHONSTARTUP PYTHONUSERBASE
+export PYTHONHOME="$RUNTIME_ROOT/python" PYTHONPATH="$RUNTIME_ROOT/site-packages" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 if [[ ! -x "$PYTHON" ]]; then
   note ""
   note "FAILED: pack python missing at \`$RUNTIME_ROOT/python/bin/python3\`."
