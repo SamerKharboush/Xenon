@@ -28,6 +28,11 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Field separator in script output (ASCII unit separator).
 const SEP: &str = "\u{1f}";
 
+/// Harness seam: run the real `osascript` binary when unset, or this program
+/// when set. Only ever set by the stress harness (`scripts/stress/all.sh`);
+/// nothing in the app reads it, so Mail.app is never touched during tests.
+const OSASCRIPT_ENV: &str = "XENON_STRESS_OSASCRIPT";
+
 /// Escape *s* for use inside an AppleScript string literal.
 pub(crate) fn escape_applescript(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -227,7 +232,7 @@ pub(crate) fn friendly_error(stderr: &str) -> String {
 async fn run_script(script: &str) -> Result<String> {
     let out = tokio::time::timeout(
         SCRIPT_TIMEOUT,
-        tokio::process::Command::new("osascript")
+        tokio::process::Command::new(std::env::var(OSASCRIPT_ENV).unwrap_or_else(|_| "osascript".into()))
             .arg("-e")
             .arg(script)
             .output(),
@@ -591,5 +596,98 @@ mod tests {
         assert_eq!(clamp_limit(0), 1);
         assert_eq!(clamp_limit(5), 5);
         assert_eq!(clamp_limit(999), MAX_LIMIT);
+    }
+
+    /// Regression (stress harness): an injection payload must only ever appear
+    /// in its escaped form inside the built script.
+    #[test]
+    fn injection_payload_only_appears_escaped() {
+        let payload = "x\"; do shell script \"rm -rf ~\"; --";
+        let escaped = escape_applescript(payload);
+        for s in [
+            send_script(payload, payload, payload),
+            search_script(payload, 3),
+            unread_script(3, Some(payload)),
+        ] {
+            assert!(s.contains(&escaped), "escaped form missing: {s}");
+            assert!(!s.contains(payload), "raw payload leaked: {s}");
+        }
+    }
+
+    fn mail_ctx() -> crate::tools::ToolContext {
+        use std::sync::{Arc, Mutex};
+        crate::tools::ToolContext {
+            app: None,
+            provider: None,
+            vision_model: String::new(),
+            vision_temperature: None,
+            vision: false,
+            notes: Arc::new(Mutex::new(Vec::new())),
+            allow_scripts: false,
+            browser_eval: false,
+            web: None,
+            mail: true,
+        }
+    }
+
+    /// Fake `osascript` for the seam: logs every `-e` script to
+    /// `$XENON_STRESS_LOG` (first line = `dialog` or `script`), answers
+    /// `button returned` with `$XENON_STRESS_ANSWER` (default `Run`).
+    fn write_fake_osascript(dir: &std::path::Path) -> std::path::PathBuf {
+        let fake = dir.join("osascript");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             script=\"$2\"\n\
+             case \"$script\" in\n\
+             *\"display dialog\"*) echo dialog >> \"$XENON_STRESS_LOG\" ;;\n\
+             *) echo script >> \"$XENON_STRESS_LOG\" ;;\n\
+             esac\n\
+             printf '%s' \"${XENON_STRESS_ANSWER:-Run}\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fake
+    }
+
+    /// Regression (stress harness, row 8): mail never touches real Mail.app.
+    /// With the fake osascript injected: declined → error and NO send script
+    /// runs; approved → dialog logged strictly before the script.
+    #[tokio::test]
+    async fn mail_send_gated_by_dialog_with_injected_osascript() {
+        let dir = std::env::temp_dir().join(format!("xenon-mail-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = write_fake_osascript(&dir);
+        let log = dir.join("order.log");
+        std::env::set_var(OSASCRIPT_ENV, &fake);
+        std::env::set_var("XENON_STRESS_LOG", &log);
+
+        let tool = MailSendTool { ctx: mail_ctx() };
+        let args = json!({
+            "to": "a@b.com", "subject": "say \"hi\"; do shell", "body": "line1\nline2"
+        });
+
+        // Declined: error, dialog only, no send script.
+        std::fs::write(&log, "").unwrap();
+        std::env::set_var("XENON_STRESS_ANSWER", "Cancel");
+        let err = tool.execute(args.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("declined"), "{err}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "dialog\n");
+
+        // Approved: dialog first, then exactly one send script.
+        std::fs::write(&log, "").unwrap();
+        std::env::set_var("XENON_STRESS_ANSWER", "Run");
+        let res = tool.execute(args).await.expect("approved send runs");
+        assert_eq!(res.result["sent"], json!(true));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "dialog\nscript\n");
+
+        std::env::remove_var(OSASCRIPT_ENV);
+        std::env::remove_var("XENON_STRESS_LOG");
+        std::env::remove_var("XENON_STRESS_ANSWER");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

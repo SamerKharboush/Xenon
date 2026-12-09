@@ -48,7 +48,9 @@ pub fn confirm_dialog(message: &str) -> Result<bool> {
 }
 
 fn confirm_dialog_script(script: &str) -> Result<bool> {
-    let out = run_program("osascript", &["-e", script])?;
+    // ponytail: stress-harness seam only; unset in production.
+    let bin = std::env::var("XENON_STRESS_OSASCRIPT").unwrap_or_else(|_| "osascript".into());
+    let out = run_program(&bin, &["-e", script])?;
     if !out.0 {
         return Err(anyhow!("confirmation dialog failed: {}", out.1.trim()));
     }
@@ -120,7 +122,11 @@ impl Tool for RunScriptTool {
 
         let run_kind = kind.clone();
         let result = tokio::task::spawn_blocking(move || match run_kind.as_str() {
-            "applescript" => run_program("osascript", &["-e", &code]),
+            "applescript" => {
+                let bin = std::env::var("XENON_STRESS_OSASCRIPT")
+                    .unwrap_or_else(|_| "osascript".into());
+                run_program(&bin, &["-e", &code])
+            }
             _ => run_program("/bin/zsh", &["-c", &code]),
         })
         .await

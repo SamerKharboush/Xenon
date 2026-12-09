@@ -1054,6 +1054,32 @@ mod tests {
         assert_eq!(a, b, "default_store must return one shared instance");
     }
 
+    /// Row 9 (stress): 1000 concurrent reads against the MemBackend singleton
+    /// hit the backend exactly once and all return the same value.
+    #[test]
+    fn concurrent_reads_hit_backend_once() {
+        let backend = Arc::new(MemBackend::with_blob(r#"{"A":"sk-a"}"#));
+        let store = Arc::new(KeychainStore::with_backend(
+            backend.clone(),
+            temp_fallback(),
+        ));
+        let mut handles = Vec::new();
+        for _ in 0..1000 {
+            let s = store.clone();
+            handles.push(std::thread::spawn(move || {
+                assert_eq!(s.get("A").as_deref(), Some("sk-a"));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            backend.loads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "1000 concurrent reads must load the backend exactly once"
+        );
+    }
+
     /// Task 1: after a denied read the store backs off — repeated gets return
     /// the error without re-reading the Keychain (no prompt loop).
     #[test]

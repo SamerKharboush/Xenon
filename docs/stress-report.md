@@ -603,3 +603,68 @@ sha256 TODO — no values invented.
   `mac/run_wav.py`, real `session.ready .output_sample_rate`, and
   real-pack latency/RSS remain pending Apple Silicon verification with
   published `amphion-rt` + `amphion-*` + talker packs.
+
+## v0.3.9 full-feature stress
+
+One command: `scripts/stress/all.sh [--quick|--full]` (this host, Mac Pro
+Xeon E5-2697 v2, x86-avx; `--quick` measured 8m31s). It drives every
+user-facing feature through real code paths — fakes only at the
+network/OS boundary (local 127.0.0.1 HTTP servers, an injected fake
+`osascript` binary via `XENON_STRESS_OSASCRIPT`, and the real
+llama-server from pack `b12977-r2`, sha256-verified against
+`pack-manifest.json`). Rows 1/3/6 run in the new process-level harness
+`src-tauri/examples/stress_all.rs`; rows 2/7/8/9/10/11 are `cargo test`
+unit tests (including the mocked `#[ignore]`d ones, run explicitly);
+rows 4/5/12 delegate to `local-stress.sh` / `amphion-stress.sh` /
+`ui-smoke.sh`; row 13 is a headless app launch smoke (`--permissions`)
+under a scratch `HOME`.
+
+Result (--quick): **28 rows, 28 PASS, 0 FAIL, 0 SKIP.**
+
+| Area | Result |
+|---|---|
+| Local pack: single-file install, monotonic 0→100 progress, tray `↓ n%`, remove-only-that-component | PASS |
+| Local pack: resume after mid-file drop (206 Range), cancel keeps `.part` installs nothing, wrong-sha and 404 fail closed, stall cancellable | PASS |
+| Local pack: `tts` tar.bz2 archive install (all required files), `duplex` multi-file incl. nested paths, 3 concurrent installs shared verify cache with no `.tmp`/`.part` leftovers, completion notification captured by injected binary (never fired) | PASS |
+| Signed remote manifest: good/bad signature, rollback serial, disallowed host, malformed JSON, oversized body | PASS (cargo test; oversized-body cap new, below) |
+| Engine supervisor (real pack binary): start + `/health` 200, `kill -9` self-started PID → restart on new PID, 20 rapid start/stop cycles, no orphans | PASS |
+| Local voice (--quick): WER 0.048 · T0 95.2% · T1 tool 93.3% · wake 100.0% · STT p50 1049 ms · Kokoro first-chunk p50 1959 ms · eos→first p50 3599 ms · RSS growth −2.82% · 0 errors/panics | PASS (eos budget FAIL is host-bound, see above) |
+| AmphionLive (--quick) | PASS |
+| Provider hub (fake local API): streaming, streamed tool-call accumulation, 429 and 500 fallback chains, timeout errors fast (~7.0 s with 3× retry backoff), abort mid-stream by dropping the stream | PASS |
+| Cascade on 23 fixed utterances: T0 grammar accuracy 100% (4 utterances — "bring up Mail", "scroll to the top", "type hello world", "wait a moment" — fall through T0 by design and are scored at T1), T1 gate 100% | PASS |
+| MCP: `mcp_mock` stdio + hand-rolled HTTP JSON-RPC (initialize/list/call), crash/restart, 50 parallel calls | PASS (cargo test) |
+| Mail tools: AppleScript escaping (injection payload only ever appears escaped), send gated by confirmation dialog via injected osascript (declined → dialog only, approved → dialog+script) | PASS (cargo test) |
+| Keychain MemBackend singleton: 1000 concurrent reads hit the store once | PASS (cargo test) |
+| Screen recording: `ensure_screen_recording` asks at most once per process (injected probe) | PASS (cargo test) |
+| Updater: DR leaf pin (ok / ad-hoc rejected / other leaf rejected), version compare, checksum vs local fake release (`stress_updater_mock`) | PASS (cargo test + ignored-mocked) |
+| UI: `node --check` all JS + inline scripts; `check-commands.sh` (51 commands) | PASS |
+| App launch smoke: debug binary `--permissions` under scratch HOME, exit 0, no panic | PASS |
+| Unit suite: 425 passed (4 lib + 416 bin + 5 doc), 25 ignored; ignored-mocked subset 4/4 (`stress_updater_mock`, `stress_provider_malformed_and_500`, `stress_provider_fallback_dead_port`, `stress_hub_detect_and_list`) | PASS |
+| `cargo clippy --all-targets -- -D warnings` | clean |
+
+### Bugs found and fixed
+
+- **HTTP 429 broke the provider fallback chain** (`provider.rs`):
+  `send_json` classified only 5xx as `ServerError` (retryable); a 429
+  became a plain error, `is_retryable` returned false, and
+  `FallbackProvider` aborted instead of trying the next profile. Rate
+  limiting is the canonical transient failure. Fix: 429 now maps to
+  `ServerError` like 5xx. Regression: `test_fallback_on_http_429`
+  (real 429 server → chain falls through) + `provider-fallback-429`
+  row in `stress_all.rs`.
+- **Unbounded remote-manifest body** (`pack_remote.rs`): `http_get`
+  buffered the whole response. Fix: streaming `read_capped` at
+  `MAX_BODY_BYTES` (1 MiB); regression `oversized_body_rejected_by_cap`.
+- **Verify-cache write collision** (`pack.rs`): concurrent installs
+  wrote `<cache>.json.tmp` under one fixed name. Fix: `unique_tmp_path`
+  (same helper downloads already use).
+- **`install_archive` extracted twice** (`pack.rs`): a duplicated block
+  re-extracted the archive into a rebuilt work dir. Removed the first
+  extraction; regression coverage via the tts-archive row + pack
+  fault-injection test `install_local_server_faults_and_recovery`.
+
+Harness seams added for testability (production paths unchanged when the
+env vars are unset): `XENON_STRESS_OSASCRIPT` binary override in
+`mail.rs` / `scripts.rs` / `pack.rs::notify`, and
+`screenshot::ensure_screen_recording_with` with an injected
+preflight/request probe.

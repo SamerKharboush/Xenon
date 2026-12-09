@@ -47,6 +47,9 @@ pub const KNOWN_SCHEMA: u32 = 2;
 pub const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = "Xenon-Pack";
+/// Ceiling on a fetched manifest/signature body (real ones are a few KB) —
+/// a hostile or broken server must not make us buffer unbounded memory.
+const MAX_BODY_BYTES: usize = 1 << 20;
 
 /// Hosts a manifest URL may point at.
 const URL_ALLOWLIST: &[&str] = &[
@@ -304,10 +307,26 @@ async fn http_get(url: &str) -> std::result::Result<Vec<u8>, String> {
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("read failed: {e}"))
+    read_capped(resp, MAX_BODY_BYTES).await
+}
+
+/// Read the whole body, refusing as soon as it exceeds `cap` bytes (regression:
+/// previously `resp.bytes()` buffered an unbounded body).
+async fn read_capped(
+    resp: reqwest::Response,
+    cap: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    use futures_util::StreamExt;
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("read failed: {e}"))?;
+        if buf.len() + chunk.len() > cap {
+            return Err(format!("response body exceeds {cap} bytes"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Outcome of one remote check (never auto-downloads anything).
@@ -620,6 +639,47 @@ mod tests {
         assert_eq!(load_state().highest_serial, 2);
         assert_eq!(load_state().last_check_unix, 42);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (stress harness, row 2): an oversized body is refused, not
+    /// buffered. `http_get` needs a network, so test the capped reader against
+    /// a real one-shot local server.
+    #[tokio::test]
+    async fn oversized_body_rejected_by_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Consume the request before responding (hyper pipelines bytes).
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_BODY_BYTES + 1
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = [b'a'; 4096];
+            for _ in 0..(MAX_BODY_BYTES + 1) / 4096 + 1 {
+                if sock.write_all(&chunk).await.is_err() {
+                    return; // client bailed at cap; expected
+                }
+            }
+            let _ = sock.flush().await;
+        });
+        let client = reqwest::Client::new();
+        // The capped read may surface as an in-flight stream error when the
+        // server keeps pushing after the cap; both are a refusal.
+        match client.get(format!("http://{addr}/")).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let e = read_capped(resp, MAX_BODY_BYTES)
+                    .await
+                    .expect_err("oversized body must be refused");
+                assert!(e.contains("exceeds"), "got: {e}");
+            }
+            Ok(r) => assert!(r.status().is_success(), "{:?}", r.status()),
+            Err(_) => panic!("request failed"),
+        }
     }
 
     #[test]

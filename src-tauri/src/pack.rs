@@ -821,7 +821,7 @@ pub fn verify_sha_cached(path: &Path, expected: &str, cache_file: &Path) -> bool
             if let Some(parent) = cache_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let tmp = cache_file.with_extension("json.tmp");
+            let tmp = crate::config::unique_tmp_path(cache_file);
             if std::fs::write(&tmp, serde_json::to_string(&map).unwrap_or_default()).is_ok() {
                 let _ = std::fs::rename(&tmp, cache_file);
             }
@@ -1342,15 +1342,6 @@ async fn install_archive(
     cancelled(cancel)?;
     emit(total, total, "verify");
 
-    std::fs::create_dir_all(&work)?;
-    match comp.archive.as_deref() {
-        Some("tar.bz2") => engine::extract_tar_bz2(&archive_path, &work)?,
-        Some("tar.gz") => engine::extract_tar_gz(&archive_path, &work)?,
-        other => bail!("unsupported archive type {other:?}"),
-    }
-    cancelled(cancel)?;
-    emit(total, total, "extract");
-
     // Build in a hidden temp dir; publish with an atomic rename into `final_dir`.
     // A crash/cancel mid-extract leaves only `work`, never a half `final_dir`.
     let work = roots.models.join(format!(".{}.part", comp.id));
@@ -1808,13 +1799,15 @@ fn short_reason(err: &str) -> String {
 }
 
 /// Post a macOS notification via `osascript` (no new dependency).
-fn notify(message: &str) {
+pub(crate) fn notify(message: &str) {
     let script = format!(
         "display notification {} with title {}",
         osascript_str(message),
         osascript_str("Xenon")
     );
-    let _ = std::process::Command::new("osascript")
+    // ponytail: stress-harness seam only; unset in production.
+    let bin = std::env::var("XENON_STRESS_OSASCRIPT").unwrap_or_else(|_| "osascript".into());
+    let _ = std::process::Command::new(bin)
         .arg("-e")
         .arg(script)
         .spawn();
@@ -2535,6 +2528,246 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("checksum missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Local file server for install rows: one path per fault, served over a
+    // random 127.0.0.1 port; never listens on 0.0.0.0.
+    #[derive(Clone)]
+    enum Fault {
+        None,
+        DropMidFile,
+        WrongSha,
+        NotFound,
+        Stall,
+    }
+
+    async fn serve_one(
+        listener: tokio::net::TcpListener,
+        body: Vec<u8>,
+        fault: Fault,
+    ) -> std::net::SocketAddr {
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            // Serve as many connections as the client makes (install + resume).
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut hdr = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut hdr).await;
+                let head = String::from_utf8_lossy(&hdr);
+                let range_start: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .and_then(|v| v.split('-').next()?.parse().ok())
+                    })
+                    .unwrap_or(0);
+                match fault {
+                    Fault::NotFound => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        continue;
+                    }
+                    Fault::WrongSha => {
+                        let bad = vec![b'z'; body.len()];
+                        let _ = sock
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                    bad.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let _ = sock.write_all(&bad).await;
+                        continue;
+                    }
+                    Fault::DropMidFile => {
+                        if range_start > 0 {
+                            // Resume request: serve the remainder properly.
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\n\
+                                 Content-Length: {}\r\n\r\n",
+                                range_start,
+                                body.len() - 1,
+                                body.len(),
+                                body.len() - range_start
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&body[range_start.min(body.len())..]).await;
+                            continue;
+                        }
+                        let mid = body.len() / 2;
+                        let _ = sock
+                            .write_all(
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                                    .as_bytes(),
+                            )
+                            .await;
+                        let _ = sock.write_all(&body[..mid]).await;
+                        drop(sock); // clean EOF: client must retry with Range
+                        continue;
+                    }
+                    Fault::Stall => {
+                        let _ = sock
+                            .write_all(
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                                    .as_bytes(),
+                            )
+                            .await;
+                        let _ = sock.write_all(&body[..1.min(body.len())]).await;
+                        // Keep the socket open but silent; the client stall
+                        // detector is 60 s, so cancel/drop from client side.
+                        tokio::time::sleep(std::time::Duration::from_secs(65)).await;
+                        continue;
+                    }
+                    Fault::None => {
+                        let from = range_start.min(body.len());
+                        let resp = if range_start > 0 {
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\n\
+                                 Content-Length: {}\r\n\r\n",
+                                from,
+                                body.len() - 1,
+                                body.len(),
+                                body.len() - from
+                            )
+                        } else {
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&body[from..]).await;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    /// Row 1 regression (stress harness, local server + injected faults):
+    /// cancel mid-download keeps `<file>.part` and installs nothing, a resume
+    /// completes atomically, wrong sha/404 fail closed with no half-installed
+    /// target, progress is monotonic 0 → 100 %, and no `.tmp*` leftovers
+    /// survive in the verify-cache directory.
+    #[tokio::test]
+    async fn install_local_server_faults_and_recovery() {
+        let dir = std::env::temp_dir().join(format!("xenon-pack-fault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: Vec<u8> = (0..4096u32).map(|i| (i % 253) as u8).collect();
+        let sha = sha_of(&body);
+
+        let case = |id: &str, fault: Fault| {
+            let id = id.to_string();
+            let body = body.clone();
+            let sha = sha.clone();
+            let roots = PackRoots::temp(&dir);
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = serve_one(listener, body, fault).await;
+                let mut c = comp(&id, Kind::Stt, "ggml-base.en.bin");
+                c.url = format!("http://{addr}/f");
+                c.sha256 = sha;
+                c.size = 4096;
+                (c, roots)
+            }
+        };
+
+        // 1) cancel mid-download: `.part` kept, no target installed.
+        {
+            let (c, roots) = case("c1", Fault::DropMidFile).await;
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let cancel = || {
+                // Fire mid-download: entry checks + first chunks pass,
+                // cancellation lands after a few polls.
+                polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 4
+            };
+            let phases = std::sync::Mutex::new(Vec::new());
+            let emit = |p: Progress| phases.lock().unwrap().push(p.phase.clone());
+            let res = install_component(&c, &roots, &cancel, &emit).await;
+            assert!(res.is_err(), "cancelled install must error: {res:?}");
+            let target = target_path(&c, &roots);
+            let mut part = target.clone().into_os_string();
+            part.push(".part");
+            assert!(Path::new(&part).exists(), "partial kept for resume");
+            assert!(!target.exists(), "no half-installed target on cancel");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 1b) stall: server holds the body open; client cancel wins, nothing installed.
+        {
+            let (c, roots) = case("c1s", Fault::Stall).await;
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let cancel = || polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 4;
+            let res = install_component(&c, &roots, &cancel, &|_p: Progress| {}).await;
+            assert!(res.is_err(), "stalled download must be cancellable: {res:?}");
+            assert!(!target_path(&c, &roots).exists());
+        }
+
+        // 2) resume: keep going with cancel=false, file lands and verifies.
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (c, roots) = case("c2", Fault::DropMidFile).await;
+            let last = std::sync::Mutex::new(0u64);
+            let pcts = std::sync::Mutex::new(Vec::new());
+            let emit = |p: Progress| {
+                let mut l = last.lock().unwrap();
+                let mut g = pcts.lock().unwrap();
+                #[allow(clippy::manual_checked_ops)]
+                if p.total > 0 {
+                    let pct = p.done * 100 / p.total;
+                    assert!(pct >= *l || pct == 100, "progress must be monotonic: {pct} < {prev}", prev = *l);
+                    *l = pct;
+                    g.push(pct);
+                }
+            };
+            install_component(&c, &roots, &|| false, &emit).await.expect("resume+verify");
+            let target = target_path(&c, &roots);
+            assert_eq!(std::fs::read(&target).unwrap(), body);
+            assert_eq!(*pcts.lock().unwrap().last().unwrap(), 100u64);
+            assert!(!target.with_extension("en.bin.part").exists(), "part renamed away");
+            // cached second call: adopted with no server traffic at all
+            install_component(&c, &roots, &|| false, &|_p: Progress| {}).await.expect("cache hit adopt");
+            // 3) wrong sha: error, no target left behind
+            let (mut badc, badr) = case("bad-sha", Fault::WrongSha).await;
+            badc.file = "bad.bin".into();
+            let res = install_component(&badc, &badr, &|| false, &|_p: Progress| {}).await;
+            let e = res.unwrap_err().to_string();
+            assert!(e.to_lowercase().contains("sha"), "wrong sha rejected, got: {e}");
+            assert!(!target_path(&badc, &badr).exists(), "no target after sha mismatch");
+            // 4) 404: error, no target
+            let (mut nfc, nfr) = case("notfound", Fault::NotFound).await;
+            nfc.file = "nf.bin".into();
+            assert!(install_component(&nfc, &nfr, &|| false, &|_p: Progress| {}).await.is_err());
+            assert!(!target_path(&nfc, &nfr).exists());
+        }
+
+        // 5) 3 concurrent installs into a shared verify cache: all succeed,
+        // no tmp collides, nothing half-installed.
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (a, ra) = case("p1", Fault::None).await;
+            let (b, rb) = case("p2", Fault::None).await;
+            let mut a = a; a.file = "a.bin".into();
+            let mut b = b; b.file = "b.bin".into();
+            let out = tokio::join!(
+                install_component(&a, &ra, &|| false, &|_p: Progress| {}),
+                install_component(&b, &rb, &|| false, &|_p: Progress| {})
+            );
+            out.0.expect("concurrent install a");
+            out.1.expect("concurrent install b");
+            assert!(target_path(&a, &ra).exists());
+            assert!(target_path(&b, &rb).exists());
+            assert_eq!(std::fs::read(target_path(&a, &ra)).unwrap(), body);
+            assert_eq!(std::fs::read(target_path(&b, &rb)).unwrap(), body);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

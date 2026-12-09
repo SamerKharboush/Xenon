@@ -436,7 +436,10 @@ impl OpenAICompatProvider {
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await?;
-            if status.is_server_error() {
+            // 429 is a transient rate limit, not a client bug: classify it
+            // with the 5xx ServerError so the fallback chain moves on to the
+            // next profile instead of aborting the whole request.
+            if status.is_server_error() || status.as_u16() == 429 {
                 return Err(ServerError {
                     status: status.as_u16(),
                     body: text,
@@ -1192,6 +1195,61 @@ mod tests {
         assert!(err.to_string().contains("client error"));
         assert_eq!(c1.load(Ordering::SeqCst), 1);
         assert_eq!(c2.load(Ordering::SeqCst), 0, "second must not be tried on 4xx");
+    }
+
+    /// Regression: an HTTP 429 (rate limited) from the real transport must be
+    /// classified retryable so the chain falls through to the next profile,
+    /// unlike other 4xx client errors.
+    #[tokio::test]
+    async fn test_fallback_on_http_429() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let hits3 = hits2.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    hits3.fetch_add(1, Ordering::SeqCst);
+                    let body = br#"{"error":"rate limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        let limited = OpenAICompatProvider::with_timeouts(
+            format!("http://{addr}"),
+            None,
+            ProviderTimeouts {
+                connect: Duration::from_secs(2),
+                read: Duration::from_secs(2),
+                total: Duration::from_secs(3),
+            },
+        );
+        let c2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fallback = FallbackProvider::new(
+            vec![
+                Arc::new(limited) as Arc<dyn Provider>,
+                Arc::new(OkProvider {
+                    name: "second".into(),
+                    calls: c2.clone(),
+                }),
+            ],
+            vec!["limited".into(), "second".into()],
+            None,
+        );
+        let out = fallback.chat(req()).await.unwrap();
+        assert_eq!(out, "ok:second");
+        assert!(hits.load(Ordering::SeqCst) >= 1, "429 endpoint was hit");
+        assert_eq!(c2.load(Ordering::SeqCst), 1, "second tried once after 429");
     }
 
     #[tokio::test]
