@@ -5,14 +5,25 @@
 Pipeline voice remains default; AmphionLive is optional Apple Silicon
 (`arm64`, macOS 14+, 16 GB minimum; sizes `1.7b`, `4b`, `9b`; `1.7b` 16–23 GB,
 `4b` 24–35 GB, `9b` 36+ GB; `9b` warns under 32 GB; `AmphionLive needs an
-Apple Silicon Mac` on unsupported systems). Keep model `amphion-1.7b`,
-`amphion-4b`, `amphion-9b`, `amphion-talker-qwen3tts`, `frontend_contract.json`,
-`amphionlive.json`, `frontend_contract_sha256`, per-file sha256 + size + URL
-verified. No invented sha256 / URL / size. Keep `schema=2`, `serial=4`; do not
-alter pinned `amphion-*`. `amphion-rt` in repo is placeholder only:
-`file=""`, `url=""`, `sha256=64 zeros`, `size=0`, `files=[]`, `_comment`
-`TODO(FINAL REPORT): placeholder sha256 (64 zeros); real runtime-pack artifact,
-sha256, file, url, size not yet published. No invented hashes.`; cannot install.
+Apple Silicon Mac` on unsupported systems; installing `amphion-rt` or any
+`amphion-*` component on non-arm64 is refused with that error). Keep model
+`amphion-1.7b`, `amphion-4b`, `amphion-9b`, `amphion-talker-qwen3tts`,
+`frontend_contract.json`, `amphionlive.json`, `frontend_contract_sha256`,
+per-file sha256 + size + URL verified. No invented sha256 / URL / size. Keep
+`schema=2`, `serial=4`; do not alter pinned `amphion-*`.
+
+**`r3` is the first published revision.** `amphion-rt` pins the published
+artifact: `file="xenon-amphion-rt-r3-arm64.tar.gz"`,
+`url="https://github.com/SamerKharboush/Xenon/releases/download/amphion-rt-r3/xenon-amphion-rt-r3-arm64.tar.gz"`,
+`sha256="97388c0dca12e2948529629063400503e191e60dbd54b0b42bde4edba9d50e0a"`,
+`size=126247663`, `archive="tar.gz"`, `dir="amphion-rt"`; sha256 sidecar
+matches; size is the archive byte count; unpacked ~488 MB; tarball root
+`amphion-rt/` containing `UPSTREAM_REV=7899b258321d95526f1df1a522b6e7b46c6a081d`,
+`python/`, `site-packages/`, `mac/`, `LICENSES/`; `licence="mixed permissive CPython PSF-2.0 + deps per LICENSES/"`;
+`licence_url="https://github.com/SamerKharboush/Xenon/releases/tag/amphion-rt-r3"`.
+Apple Silicon only. Placeholder checksums (64 zeros, all-same-char, classic
+`0123456789abcdef` repetition), invalid sha256, empty URL / file, and size=0
+are rejected everywhere; no special-case for `amphion-rt`.
 
 Build real `amphion-rt` on `macos-15` arm64 with
 `scripts/build-amphion-runtime.sh`. Required pinned `python-build-standalone`
@@ -57,7 +68,8 @@ full licence table to the job summary; license preservation (`LICENSE*`,
    `.sha256`. Release notes carry the upstream `AMPHIONLIVE_REV`.
 2. **Manifest**: copy `sha256`, `size`, `url`, and `file` from the release
    summary into the `amphion-rt` entry of `src-tauri/assets/pack-manifest.json`,
-   and remove its `_comment` TODO. Keep `schema=2`, `serial=4`.
+   and remove any `_comment` TODO. Keep `schema=2`, `serial=4`. (The `r3`
+   revision above is the first published revision.)
 3. **Bump serial + sign**: bump `serial` in the manifest (no rollback per
    ADR-0010), then sign it with `scripts/sign-manifest.sh`
    (`XENON_MANIFEST_KEY`, never committed) and publish via the manifest

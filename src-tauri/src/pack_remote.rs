@@ -456,10 +456,6 @@ mod tests {
     fn manifest_json(serial: u64) -> Vec<u8> {
         let mut man = bundled_manifest();
         man.serial = serial;
-        // The bundled `amphion-rt` placeholder (unpublished runtime pack)
-        // cannot appear in a strictly-validated remote manifest; remote
-        // serials shipping `amphion-rt` must fill in real sha256 + url.
-        man.components.retain(|c| c.id != "amphion-rt");
         serde_json::to_vec(&man).unwrap()
     }
 
@@ -583,6 +579,20 @@ mod tests {
         let sig = sign(&sk, &raw);
         let err = verify_signed_manifest(&raw, &sig, &vk, 1, 0, KNOWN_SCHEMA).unwrap_err();
         assert!(err.contains("placeholder"), "{err}");
+    }
+
+    /// The bundled (offline-fallback) manifest passes the same strict
+    /// validation as a signed remote manifest: real sha256s, real URLs,
+    /// allow-listed hosts, no placeholders. Sign it with a test key over the
+    /// serialized bytes; only `serial` must move forward.
+    #[test]
+    fn bundled_manifest_passes_same_strict_validation_as_remote() {
+        let (sk, vk) = test_keypair();
+        let mut man = bundled_manifest();
+        man.serial += 1;
+        let raw = serde_json::to_vec(&man).unwrap();
+        let sig = sign(&sk, &raw);
+        verify_signed_manifest(&raw, &sig, &vk, 1, 0, KNOWN_SCHEMA).unwrap();
     }
 
     /// Task 8: the committed `assets/manifest.pub` must parse as a valid

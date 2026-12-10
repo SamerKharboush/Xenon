@@ -28,8 +28,15 @@ default. No artifact, pinned URL, sha256, size, or invented hash is claimed.
   `08c72cad5e2fd0f41730c8bd1f28149585e46361`, voice `serena`; review Qwen3-TTS
   + model-card license. Do not assume Qwen license covers model weights.
 
-`amphion-rt` sha256 TODO; real runtime-pack artifact, sha256, file, url, size,
-license scan + legal review not yet published. No invented hashes.
+`amphion-rt` runtime pack `r3` (first published revision):
+`xenon-amphion-rt-r3-arm64.tar.gz`; sha256
+`97388c0dca12e2948529629063400503e191e60dbd54b0b42bde4edba9d50e0a`;
+size 126247663; URL
+`https://github.com/SamerKharboush/Xenon/releases/download/amphion-rt-r3/xenon-amphion-rt-r3-arm64.tar.gz`;
+licence mixed permissive CPython PSF-2.0 + deps per `LICENSES/` in the pack;
+see `LICENSES/` + `THIRD_PARTY_NOTICES.md` anchors in the runtime pack;
+licence_url →
+`https://github.com/SamerKharboush/Xenon/releases/tag/amphion-rt-r3`.
 
 ## Kyutai Pocket-TTS Model (optional)
 

@@ -131,22 +131,10 @@ impl Component {
             bail!("component id is empty");
         }
         if self.kind != Kind::Duplex {
+            require_real_sha(&self.sha256, &self.id)?;
             return Ok(());
         }
-        // Bundled `amphion-rt` placeholder: real runtime-pack artifact +
-        // sha256 + size not yet published (see FINAL REPORT TODO). Only the
-        // fully-empty placeholder shape is accepted here; remote manifests
-        // are checked strictly in `pack_remote::verify_signed_manifest`.
-        if self.id == "amphion-rt"
-            && self.files.is_empty()
-            && self.file.is_empty()
-            && self.url.is_empty()
-            && self.size == 0
-            && self.sha256.len() == 64
-            && self.sha256.chars().all(|c| c == '0')
-        {
-            return Ok(());
-        }
+
         if !self.files.is_empty() {
             for f in &self.files {
                 validate_relative_file(&f.file, &self.id)?;
@@ -265,6 +253,29 @@ pub struct PackManifest {
 /// The bundled manifest (offline fallback; ADR-0010 floor).
 pub fn bundled_manifest() -> PackManifest {
     serde_json::from_str(PACK_MANIFEST_JSON).expect("pack-manifest.json must parse")
+}
+
+/// Error shown when an AmphionLive component is requested on a machine that
+/// is not Apple Silicon.
+pub const AMPHION_APPLE_SILICON_ERROR: &str = "AmphionLive needs an Apple Silicon Mac";
+
+/// Is `component_id` an AmphionLive pack component (`amphion-rt`,
+/// `amphion-1.7b`, `amphion-4b`, `amphion-9b`, `amphion-talker-qwen3tts`, …)?
+pub fn is_amphion_component(component_id: &str) -> bool {
+    component_id.starts_with("amphion-")
+}
+
+/// Gate: installing `amphion-rt` or any `amphion-*` component on non-arm64
+/// is refused with [`AMPHION_APPLE_SILICON_ERROR`]. Other components are
+/// unaffected. Pure; tested with injected [`DeviceInfo`].
+pub fn check_amphion_component_platform(component_id: &str, device: &DeviceInfo) -> Result<()> {
+    if !is_amphion_component(component_id) {
+        return Ok(());
+    }
+    if device.arch != "arm64" {
+        bail!("{AMPHION_APPLE_SILICON_ERROR}");
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------- device info
@@ -684,14 +695,17 @@ pub fn is_installed(comp: &Component, roots: &PackRoots) -> bool {
 
 pub fn is_installed_cached(comp: &Component, roots: &PackRoots, cache_file: &Path) -> bool {
     if comp.kind == Kind::Duplex {
-        // Never accept an invented / placeholder runtime pack. The bundled
-        // `amphion-rt` has no artifact until its real sha256 + URL are pinned.
-        if comp.id == "amphion-rt"
-            && comp.files.is_empty()
-            && comp.url.is_empty()
-            && comp.sha256 == "0".repeat(64)
-        {
-            return false;
+        let files = comp.duplex_files();
+        if files.is_empty() {
+            if require_real_sha(&comp.sha256, &comp.id).is_err() {
+                return false;
+            }
+        } else {
+            for f in &files {
+                if require_real_sha(&f.sha256, &format!("{}:{}", comp.id, f.file)).is_err() {
+                    return false;
+                }
+            }
         }
         let base = target_path(comp, roots);
         if !comp.files.is_empty() {
@@ -881,8 +895,19 @@ fn validate_relative_file(file: &str, component: &str) -> Result<()> {
 }
 
 fn require_real_sha(sha: &str, what: &str) -> Result<()> {
-    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+    let s = sha.trim();
+    if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("{what} checksum missing from manifest");
+    }
+    // Reject placeholders (all-same-char, classic counting repetition, 64
+    // zeros); no invented hashes anywhere, no exceptions.
+    let lower = s.to_ascii_lowercase();
+    let first = lower.as_bytes()[0];
+    if lower.as_bytes().iter().all(|&b| b == first) {
+        bail!("{what} checksum is a placeholder");
+    }
+    if lower == "0123456789abcdef".repeat(4) {
+        bail!("{what} checksum is a placeholder");
     }
     Ok(())
 }
@@ -1108,6 +1133,7 @@ pub async fn install_component(
     if comp.kind == Kind::Duplex {
         return install_duplex(comp, roots, cancel, &emit_c).await;
     }
+    require_real_sha(&comp.sha256, &comp.id)?;
 
     // Existing files with matching hash are adopted as installed. Hashing (on
     // a cache miss) runs off the async/UI thread via `spawn_blocking`.
@@ -1190,6 +1216,15 @@ async fn install_duplex(
     emit_c: &(dyn Fn(u64, u64, &str) + Send + Sync),
 ) -> Result<()> {
     // Fail closed before touching disk on placeholder / malformed checksums.
+    let files_to_check = comp.duplex_files();
+    if files_to_check.is_empty() {
+        require_real_sha(&comp.sha256, &comp.id)?;
+    } else {
+        for f in &files_to_check {
+            require_real_sha(&f.sha256, &format!("{}:{}", comp.id, f.file))?;
+        }
+    }
+
     let already = {
         let comp = comp.clone();
         let roots = roots.clone();
@@ -1208,6 +1243,7 @@ async fn install_duplex(
     let mut offset = 0u64;
     emit_c(0, total, "download");
     let dest_root = target_path(comp, roots);
+    let dest_root_preexisted = dest_root.exists();
     std::fs::create_dir_all(&dest_root)?;
 
     let files = comp.duplex_files();
@@ -1232,14 +1268,23 @@ async fn install_duplex(
             let total = if total > 0 { total } else { done };
             emit_c(done, total, "download");
         };
-        engine::download_verified_cancellable_partial(
+        if let Err(e) = engine::download_verified_cancellable_partial(
             &comp.url,
             &dest,
             Some(&comp.sha256),
             &mut progress,
             cancel,
         )
-        .await?;
+        .await
+        {
+            // Atomic: no half-installed dir on sha mismatch (or any
+            // download failure) — nothing was extracted; remove only what we
+            // created. Sha mismatch removes `.partial` itself.
+            if !dest_root_preexisted {
+                let _ = std::fs::remove_dir_all(&dest_root);
+            }
+            return Err(e);
+        }
         if let Some(archive_type) = comp.archive.as_deref() {
             let work = dest_root.join(".extract.tmp");
             let _ = std::fs::remove_dir_all(&work);
@@ -1839,6 +1884,13 @@ async fn pack_install_run(
     let ids = expand_selection(&man, args.tier.as_deref(), args.components.as_deref())
         .map_err(|e| e.to_string())?;
 
+    // AmphionLive (`amphion-rt`, `amphion-*`) is Apple Silicon only; refuse
+    // before any disk or network work on non-arm64 machines.
+    let device = device_info(&app_data_dir());
+    for id in &ids {
+        check_amphion_component_platform(id, &device).map_err(|e| e.to_string())?;
+    }
+
     let cancel = mgr.cancelled_fn();
     let app2 = app.clone();
     let mgr2 = mgr.clone();
@@ -2093,6 +2145,9 @@ pub async fn pack_remove(args: PackRemoveArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tar::Builder as TarBuilder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
 
     fn dev(arch: &str, profile: &str, ram: f64, free: f64) -> DeviceInfo {
         DeviceInfo {
@@ -2200,18 +2255,6 @@ mod tests {
             assert_eq!(a.sha256.len(), 64, "{}", a.sha256);
         }
         for c in &man.components {
-            // Bundled `amphion-rt` is an explicit placeholder: runtime-pack
-            // artifact + sha256 + size unknown; no invented hashes.
-            if c.id == "amphion-rt" {
-                assert_eq!(c.kind, Kind::Duplex, "{}", c.id);
-                assert_eq!(c.sha256, "0".repeat(64), "{}", c.id);
-                assert!(c.file.is_empty(), "{}", c.id);
-                assert!(c.url.is_empty(), "{}", c.id);
-                assert_eq!(c.size, 0, "{}", c.id);
-                assert!(c.files.is_empty(), "{}", c.id);
-                c.validate().unwrap();
-                continue;
-            }
             assert!(!c.licence.is_empty(), "{}", c.id);
             if c.kind == Kind::Duplex && !c.files.is_empty() {
                 // Per-file downloads: top-level file/url/sha256 need not be set.
@@ -2338,6 +2381,47 @@ mod tests {
             dir: None,
             model_id: None,
             default: false,
+        }
+    }
+
+    fn injected_device(arch: &str) -> DeviceInfo {
+        DeviceInfo {
+            arch: arch.into(),
+            model: "Mac".into(),
+            cpu_brand: String::new(),
+            physical_cores: 12,
+            logical_cores: 24,
+            cpu_profile: if arch == "arm64" { "arm64" } else { "x86-avx" }.into(),
+            ram_gb: 64.0,
+            gpus: vec![],
+            free_disk_gb: 100.0,
+            macos: "15.0".into(),
+        }
+    }
+
+    /// Gating: installing `amphion-rt` or any `amphion-*` component on
+    /// non-arm64 is refused with "AmphionLive needs an Apple Silicon Mac"
+    /// (injected DeviceInfo; no disk / network touched). Other components
+    /// are unaffected. arm64 is accepted.
+    #[test]
+    fn amphion_components_refused_on_non_arm64() {
+        let x86 = injected_device("x86_64");
+        let arm = injected_device("arm64");
+        let amphion_ids = [
+            "amphion-rt",
+            "amphion-1.7b",
+            "amphion-4b",
+            "amphion-9b",
+            "amphion-talker-qwen3tts",
+        ];
+        for id in amphion_ids {
+            let err = check_amphion_component_platform(id, &x86).unwrap_err();
+            assert_eq!(err.to_string(), AMPHION_APPLE_SILICON_ERROR, "id={id}");
+            check_amphion_component_platform(id, &arm).unwrap();
+        }
+        // non-amphion components are unaffected on either arch
+        for id in ["vad-silero-v6.2.0", "stt-whisper-base-en", "engine", "tts-kokoro-multi-v1_0", "reflex-qwen3-0.6b"] {
+            check_amphion_component_platform(id, &x86).unwrap();
         }
     }
 
@@ -2528,6 +2612,81 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("checksum missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_installed_cached_rejects_placeholder_sha_even_with_marker() {
+        let dir = std::env::temp_dir().join(format!("xenon-pack-installed-ph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = PackRoots::temp(&dir);
+        let mut c = comp("amphion-rt", Kind::Duplex, "x.tar.gz");
+        c.sha256 = "0".repeat(64);
+        c.size = 1;
+        let base = target_path(&c, &roots);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join(".xenon-duplex-installed"), b"ok").unwrap();
+        assert!(!is_installed_cached(&c, &roots, &dir.join("cache.json")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn component_validate_rejects_placeholder_sha_for_non_duplex() {
+        for sha in [
+            "0".repeat(64),
+            "f".repeat(64),
+            "a".repeat(64),
+            "0123456789abcdef".repeat(4),
+            "TODO".into(),
+            String::new(),
+            "0".repeat(63),
+        ] {
+            let mut c = comp("stt-whisper-base-en", Kind::Stt, "ggml-base.en.bin");
+            c.sha256 = sha.clone();
+            let err = c.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("checksum"),
+                "sha={sha:?}: {err}"
+            );
+        }
+    }
+
+    /// Placeholder checksums (64 zeros, all-same-char, classic counting,
+    /// invalid hex, empty) are rejected for kind=duplex too — no special
+    /// case for any component id. Nothing touches disk or network.
+    #[tokio::test]
+    async fn duplex_install_refuses_placeholder_sha() {
+        let dir = std::env::temp_dir().join(format!("xenon-pack-duplex-ph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = PackRoots::temp(&dir);
+        let cancel = || false;
+        let emit = |_p: Progress| {};
+        for id in ["amphion-rt", "amphion-1.7b", "amphion-4b", "amphion-9b", "amphion-talker-qwen3tts"] {
+            for sha in [
+                "0".repeat(64),
+                "f".repeat(64),
+                "a".repeat(64),
+                "0123456789abcdef".repeat(4),
+                "TODO".into(),
+                String::new(),
+                "0".repeat(63),
+            ] {
+                let mut c = comp(id, Kind::Duplex, "x.tar.gz");
+                c.sha256 = sha.clone();
+                c.url = "http://127.0.0.1:1/never".into();
+                c.size = 1;
+                c.archive = Some("tar.gz".into());
+                let err = install_component(&c, &roots, &cancel, &emit)
+                    .await
+                    .unwrap_err();
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("checksum") || msg.contains("placeholder"),
+                    "id={id} sha={sha:?}: {msg}"
+                );
+                assert!(!msg.contains("HTTP"), "must refuse before network: {msg}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2891,6 +3050,136 @@ mod tests {
         assert!(is_installed(vad, &roots));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Local HTTP test server serving a small tar.gz with the amphion-rt
+    /// top-level layout through the real install code for kind=duplex archive.
+    /// Asserts the runtime root amphion.rs resolves contains those paths,
+    /// and remove() cleans it. Atomic: no half-installed dir on sha mismatch.
+    #[tokio::test]
+    async fn amphion_rt_install_path_local_server() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!("xenon-pack-amphion-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a small tar.gz with the amphion-rt layout
+        let payload_dir = dir.join("payload");
+        std::fs::create_dir_all(payload_dir.join("amphion-rt/python/bin")).unwrap();
+        std::fs::create_dir_all(payload_dir.join("amphion-rt/site-packages/amphionlive_mlx")).unwrap();
+        std::fs::create_dir_all(payload_dir.join("amphion-rt/mac")).unwrap();
+        std::fs::write(payload_dir.join("amphion-rt/python/bin/python3"), b"#!/bin/sh\necho python3 stub\n").unwrap();
+        std::fs::write(payload_dir.join("amphion-rt/site-packages/amphionlive_mlx/__init__.py"), b"# amphionlive_mlx stub\n").unwrap();
+        std::fs::write(payload_dir.join("amphion-rt/UPSTREAM_REV"), b"7899b258321d95526f1df1a522b6e7b46c6a081d\n").unwrap();
+
+        // Create tar.gz
+        let archive_path = dir.join("amphion-rt.tar.gz");
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut encoder = GzEncoder::new(file, Compression::default());
+            {
+                let mut tar = TarBuilder::new(&mut encoder);
+                tar.append_dir_all("amphion-rt", payload_dir.join("amphion-rt")).unwrap();
+                tar.finish().unwrap();
+            }
+            encoder.finish().unwrap();
+        }
+
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(&archive_bytes))
+        };
+        let size = archive_bytes.len() as u64;
+
+        // Start a local HTTP server
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let archive_bytes_clone = archive_bytes.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return; };
+                let mut hdr = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut hdr).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    archive_bytes_clone.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&archive_bytes_clone).await;
+            }
+        });
+
+        let roots = PackRoots::temp(&dir);
+        let c = Component {
+            id: "amphion-rt".into(),
+            kind: Kind::Duplex,
+            name: "AmphionLive runtime (Apple Silicon)".into(),
+            file: "xenon-amphion-rt-r3-arm64.tar.gz".into(),
+            url: format!("http://{addr}/amphion-rt.tar.gz"),
+            sha256: sha256.clone(),
+            size,
+            files: Vec::new(),
+            licence: "Apache-2.0".into(),
+            licence_url: String::new(),
+            requires_accept: false,
+            archive: Some("tar.gz".into()),
+            dir: Some("amphion-rt".into()),
+            model_id: None,
+            default: false,
+        };
+
+        // Install it
+        let phases = std::sync::Mutex::new(Vec::new());
+        let cancel = || false;
+        let emit = |p: Progress| phases.lock().unwrap().push(p.phase.clone());
+        install_component(&c, &roots, &cancel, &emit)
+            .await
+            .expect("amphion-rt install");
+
+        // Verify the runtime root contains the expected paths
+        let runtime_root = roots.models.join("amphion").join("amphion-rt");
+        assert!(runtime_root.join("python/bin/python3").is_file(), "python/bin/python3 missing");
+        assert!(runtime_root.join("site-packages/amphionlive_mlx/__init__.py").is_file(), "site-packages missing");
+        assert!(runtime_root.join("mac").is_dir(), "mac dir missing");
+        assert!(runtime_root.join("UPSTREAM_REV").is_file(), "UPSTREAM_REV missing");
+        assert_eq!(
+            std::fs::read_to_string(runtime_root.join("UPSTREAM_REV")).unwrap().trim(),
+            "7899b258321d95526f1df1a522b6e7b46c6a081d"
+        );
+
+        // Verify remove() cleans it
+        remove_component(&c, &roots).unwrap();
+        assert!(!runtime_root.exists(), "runtime root not cleaned on remove");
+
+        // Test atomic: no half-installed dir on sha mismatch
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let bad_archive = vec![b'z'; archive_bytes.len()];
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else { return; };
+                let mut hdr = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut hdr).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    bad_archive.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&bad_archive).await;
+            }
+        });
+
+        let mut bad_c = c.clone();
+        bad_c.url = format!("http://{addr2}/amphion-rt.tar.gz");
+        // Keep the same sha256 but serve wrong content -> sha mismatch
+        let res = install_component(&bad_c, &roots, &|| false, &|_p: Progress| {}).await;
+        assert!(res.is_err(), "wrong sha must fail");
+        assert!(!runtime_root.exists(), "no half-installed dir on sha mismatch");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
 #[cfg(test)]
 mod tray_tests {

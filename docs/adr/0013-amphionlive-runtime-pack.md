@@ -83,19 +83,19 @@ AMPHIONLIVE_REV                   pinned commit
   `.dist-info/RECORD`, `.dist-info/LICENSE*`, `.dist-info/NOTICE*`
 - no invented sha256 / URL / size / `frontend_contract_sha256`
 
-Publish a real artifact, verify sha256 + size + per-file sha256, then fill
-`src-tauri/assets/pack-manifest.json` `amphion-rt` `file`, `url`, `sha256`,
-`size`, remove the `_comment` TODO, `schema=2`, `serial=4`. Fill `amphion-rt`
-artifact sha256 TODO. Fill required model `frontend_contract.json` /
-`amphionlive.json` linkage `frontend_contract_sha256` when publishing pinned
-models. Keep `amphion-1.7b`, `amphion-4b`, `amphion-9b`,
-`amphion-talker-qwen3tts` pins intact. Signed remote manifest verification
-remains strict; bundled `amphion-rt` placeholder is accepted only in development
-and rejected for install / installed checks / remote verification. It cannot
-install until real `file`, `url`, `sha256`, `size`, artifact, per-file sha256,
+Published `amphion-rt-r3` (`r3`, first published revision): verified sha256 +
+size; `src-tauri/assets/pack-manifest.json` `amphion-rt` `file`, `url`,
+`sha256`, `size` filled; `_comment` TODO removed; `schema=2`, `serial=4`.
+Fill required model `frontend_contract.json` / `amphionlive.json` linkage
+`frontend_contract_sha256` when publishing pinned models. Keep `amphion-1.7b`,
+`amphion-4b`, `amphion-9b`, `amphion-talker-qwen3tts` pins intact. Signed
+remote manifest verification remains strict; placeholder checksums (64 zeros,
+all-same-char) are rejected; no `amphion-rt` exception. No half-installed dir
+on sha mismatch; atomic extraction only after full sha256 verification. Install
+requires real `file`, `url`, `sha256`, `size`, artifact, per-file sha256,
 license notices, `frontend_contract`, `mac/run_wav.py`, `LICENSE*`, `NOTICE*`,
-`LICENSES/`, `.dist-info/RECORD`, `mlx`, `mlx-lm`, `mlx-audio`, Metal and Apple
-Silicon verification are available.
+`LICENSES/`, `.dist-info/RECORD`, `mlx`, `mlx-lm`, `mlx-audio`, Metal and
+Apple Silicon verification.
 
 ## Verification
 

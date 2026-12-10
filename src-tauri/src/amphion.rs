@@ -1256,6 +1256,9 @@ pub fn amphion_platform_available() -> bool {
     amphion_available()
 }
 
+/// Error shown on unsupported hardware.
+pub const AMPHION_APPLE_SILICON_ERROR: &str = crate::pack::AMPHION_APPLE_SILICON_ERROR;
+
 #[tauri::command]
 pub fn amphion_available() -> bool {
     #[cfg(not(target_os = "macos"))]
@@ -1597,7 +1600,7 @@ impl Amphion {
     ) -> AmphionRunOutcome {
         let test_server = test_server_mode();
         if !test_server && !amphion_platform_available() {
-            emit_notice(&app, "AmphionLive needs an Apple Silicon Mac");
+            emit_notice(&app, AMPHION_APPLE_SILICON_ERROR);
             return AmphionRunOutcome::PipelineFallback;
         }
 

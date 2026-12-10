@@ -567,9 +567,9 @@ upstream v5.1 contract (file sha256
 never skipping — if the fixture is missing or drifted; it asserts
 `duplex_v5_1`, both built-ins present, and a non-empty system prompt.
 
-### Runtime pack (scaffold only — no artifact exists yet)
+### Runtime pack build scaffold
 
-`scripts/build-amphion-runtime.sh` now pins its defaults in-script:
+`scripts/build-amphion-runtime.sh` pins its defaults in-script:
 `PYTHON_BUILD_STANDALONE_URL` =
 `https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only.tar.gz`
 and `PYTHON_BUILD_STANDALONE_SHA256` =
@@ -581,10 +581,10 @@ build job (`bash -n`, shellcheck installed via brew when missing
 sha256 + size to `$GITHUB_STEP_SUMMARY`; no requirements.lock freshness
 recompile step — the hashed locks are the pinned guarantee), and an `engine.yml`-style release
 job (`gh release create` / `upload --clobber` with `GH_TOKEN`, tag
-`amphion-rt-<rev>`, artifact `xenon-amphion-rt-<rev>-arm64.tar.gz` + `.sha256`).
-No release has been cut. `amphion-rt` in the manifest stays a placeholder
-(`file=""`, `url=""`, sha256 64 zeros, `size=0`, `files=[]`); amphion-rt
-sha256 TODO — no values invented.
+`amphion-rt-rN`, artifact `xenon-amphion-rt-rN-arm64.tar.gz` + `.sha256`).
+`r3` is the first published revision; `amphion-rt` in the manifest pins the
+published `xenon-amphion-rt-r3-arm64.tar.gz` (real sha256 + size + URL; no
+placeholder 64-zeros; no values invented).
 
 ### Gates run on this host
 
@@ -603,6 +603,31 @@ sha256 TODO — no values invented.
   `mac/run_wav.py`, real `session.ready .output_sample_rate`, and
   real-pack latency/RSS remain pending Apple Silicon verification with
   published `amphion-rt` + `amphion-*` + talker packs.
+
+## AmphionLive real-model smoke (GitHub macos-15 VM)
+
+Real `amphion-rt-r3` + `amphion-1.7b` + `amphion-talker-qwen3tts` packs on a
+GitHub `macos-15` VM, Apple Silicon; real model output. Pack `amphion-rt`
+`r3` is the first published revision
+(`xenon-amphion-rt-r3-arm64.tar.gz`, sha256
+`97388c0dca12e2948529629063400503e191e60dbd54b0b42bde4edba9d50e0a`,
+126247663 bytes). CI VM GPU is ~5–40× slower than real Apple Silicon
+(upstream M3 Pro reference: 17.7 ms/frame, RTF 0.34).
+
+| Measurement | Value |
+| --- | --- |
+| run_wav load | 27–47 s |
+| perception | 44.6 ms/frame |
+| thinker | 111.7 ms/frame (p95 318.6) |
+| thinker decode rate | 9.9 tok/s |
+| talker RTF | 13.6 |
+| TTFA | 5388 ms |
+| peak memory | 4.14 GB |
+| Xenon session_start | 61 ms |
+| Xenon first audio | 11.0 s after end of utterance |
+| Xenon reply (time question, session-context block) | "It's 21:51 on Wednesday, December 9th, in UTC." — date/time context works; previous run without it answered "10:30 AM in the United States" |
+| Barge-in | not measurable on the VM — reply finished before the burst; server then closed the socket; unexplained |
+| Delegation via upstream run_wav (no Xenon instructions) | model replied "I can't open Safari…"; Xenon `delegate` path unverified on the real model |
 
 ## v0.3.9 full-feature stress
 

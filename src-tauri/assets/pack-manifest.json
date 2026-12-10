@@ -660,14 +660,15 @@
       "id": "amphion-rt",
       "kind": "duplex",
       "name": "AmphionLive runtime (Apple Silicon)",
-      "file": "",
-      "url": "",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0,
+      "file": "xenon-amphion-rt-r3-arm64.tar.gz",
+      "url": "https://github.com/SamerKharboush/Xenon/releases/download/amphion-rt-r3/xenon-amphion-rt-r3-arm64.tar.gz",
+      "sha256": "97388c0dca12e2948529629063400503e191e60dbd54b0b42bde4edba9d50e0a",
+      "size": 126247663,
       "files": [],
-      "licence": "Apache-2.0",
-      "licence_url": "",
-      "_comment": "TODO(FINAL REPORT): placeholder sha256 (64 zeros); real runtime-pack artifact, sha256, file, url, size not yet published. No invented hashes."
+      "archive": "tar.gz",
+      "dir": "amphion-rt",
+      "licence": "mixed permissive CPython PSF-2.0 + deps per LICENSES/",
+      "licence_url": "https://github.com/SamerKharboush/Xenon/releases/tag/amphion-rt-r3"
     }
   ],
   "tiers": {
