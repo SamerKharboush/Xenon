@@ -30,6 +30,7 @@ async-channel = "2.3"
 cpal = "0.16"
 whisper-rs = { version = "0.16", features = ["metal"] }
 sherpa-onnx = "2.0.1"
+tokio-tungstenite = "0.24"
 # Voice Processing I/O (kAudioUnitSubType_VoiceProcessingIO) capture with
 # hardware AEC + noise suppression on macOS; coreaudio-rs is MIT/Apache-2.0
 # and already in the tree via cpal. See docs/adr/0011-voice-processing-io-aec.md.

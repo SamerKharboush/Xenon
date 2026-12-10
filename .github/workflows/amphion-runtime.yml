@@ -1,0 +1,203 @@
+name: Amphion runtime pack
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "amphion-rt-*"
+    # Branch CI: build + smoke only, no release (no tag → release job skipped).
+    branches:
+      - ci/amphion-rt
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    outputs:
+      pack_rev: ${{ steps.resolve.outputs.pack_rev }}
+    env:
+      UV_MACOS_VERSION: "14"
+      AMPHIONLIVE_REPO_URL: "https://github.com/AmphionTeam/AmphionLive.git"
+      AMPHIONLIVE_REV: "7899b258321d95526f1df1a522b6e7b46c6a081d"
+      AMPHIONLIVE_REPO_DIR: "${{ github.workspace }}/.amphion-upstream"
+      PYTHON_BUILD_STANDALONE_URL: "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only.tar.gz"
+      PYTHON_BUILD_STANDALONE_SHA256: "2489be68bae32f9537f3eea1942f975db9dde5d7b75da35e94adca97657e3c90"
+      OUT_DIR: "${{ github.workspace }}/dist"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: AmphionTeam/AmphionLive
+          ref: "7899b258321d95526f1df1a522b6e7b46c6a081d"
+          path: .amphion-upstream
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+      - name: Resolve pack revision
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            rev="${GITHUB_REF_NAME#amphion-rt-}"
+          else
+            rev="ci-$(git rev-parse --short HEAD)"
+          fi
+          [[ "$rev" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad pack rev: $rev" >&2; exit 1; }
+          echo "PACK_REV=$rev" >> "$GITHUB_ENV"
+          echo "pack_rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "pack revision: $rev (tag: ${GITHUB_REF_NAME})"
+      - name: Verify shell syntax
+        shell: bash
+        run: |
+          bash -n scripts/build-amphion-runtime.sh
+          bash -n scripts/stress/amphion-stress.sh
+      - name: Shellcheck (install if missing; never fails the build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck || echo "::notice::shellcheck unavailable (brew failed); skipping shell lint"
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/build-amphion-runtime.sh scripts/stress/amphion-stress.sh
+          else
+            echo "::notice::shellcheck still unavailable; skipping shell lint"
+          fi
+      - name: Build `amphion-rt` pack (`pip check`, `mx.default_device`, `mac/run_wav.py`, relocation)
+        shell: bash
+        run: scripts/build-amphion-runtime.sh
+        env:
+          PACK_REV: ${{ env.PACK_REV }}
+          AMPHIONLIVE_REV: ${{ env.AMPHIONLIVE_REV }}
+          AMPHIONLIVE_REPO_DIR: ${{ env.AMPHIONLIVE_REPO_DIR }}
+          PYTHON_BUILD_STANDALONE_URL: ${{ env.PYTHON_BUILD_STANDALONE_URL }}
+          PYTHON_BUILD_STANDALONE_SHA256: ${{ env.PYTHON_BUILD_STANDALONE_SHA256 }}
+          OUT_DIR: ${{ env.OUT_DIR }}
+          UV_MACOS_VERSION: ${{ env.UV_MACOS_VERSION }}
+      - name: Licence gate (fail on GPL/AGPL; LGPL only via allow-list)
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="dist/xenon-amphion-rt-${PACK_REV}-arm64.tar.gz"
+          test -f "$artifact"
+          unpack="${RUNNER_TEMP}/amphion-rt-licence"
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+          tar -xzf "$artifact" -C "$unpack"
+          site="$(find "$unpack" -maxdepth 2 -type d -name site-packages -print -quit)"
+          test -n "$site"
+          python3 scripts/amphion-runtime/licence-gate.py "$site" \
+            --allow scripts/amphion-runtime/licence-allow.txt \
+            --overrides scripts/amphion-runtime/licence-overrides.txt \
+            --out "${RUNNER_TEMP}/amphion-licences.md" \
+            | tee "${RUNNER_TEMP}/amphion-licences-table.md"
+          cat "${RUNNER_TEMP}/amphion-licences.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Stress gates (mock server, no packs)
+        shell: bash
+        run: scripts/stress/amphion-stress.sh --quick
+      - name: Sha256 + artifact summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="dist/xenon-amphion-rt-${PACK_REV}-arm64.tar.gz"
+          test -f "$artifact"
+          test -f "$artifact.sha256"
+          (cd dist && shasum -a 256 -c "$(basename "$artifact.sha256")")
+          sha="$(shasum -a 256 "$artifact" | awk '{print $1}')"
+          size="$(stat -f%z "$artifact")"
+          unpacked="$(tar -tzvf "$artifact" | awk '{s += $3} END {print s}')"
+          {
+            echo "### amphion-rt artifact"
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| pack_rev | ${PACK_REV} |"
+            echo "| tag | ${GITHUB_REF_NAME} |"
+            echo "| upstream_rev | ${AMPHIONLIVE_REV} |"
+            echo "| file | $(basename "$artifact") |"
+            echo "| sha256 | $sha |"
+            echo "| size | $size bytes |"
+            echo "| unpacked_size | $unpacked bytes (target < 600 MB) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$unpacked" -gt 629145600 ]; then
+            echo "::warning::unpacked amphion-rt pack $unpacked bytes exceeds 600 MB target"
+          fi
+          echo "PACK_REV=${PACK_REV}" > "${RUNNER_TEMP}/amphion-pack-rev"
+          echo "sha256=$sha size=$size bytes"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amphion-rt-${{ env.PACK_REV }}
+          path: |
+            dist/xenon-amphion-rt-${{ env.PACK_REV }}-arm64.tar.gz
+            dist/xenon-amphion-rt-${{ env.PACK_REV }}-arm64.tar.gz.sha256
+          if-no-files-found: error
+
+  smoke:
+    # Best-effort real-model smoke; never blocks build or release.
+    continue-on-error: true
+    needs: build
+    runs-on: macos-15
+    env:
+      PACK_REV: ${{ needs.build.outputs.pack_rev }}
+      ARTIFACT: "${{ github.workspace }}/dist/xenon-amphion-rt-${{ needs.build.outputs.pack_rev }}-arm64.tar.gz"
+      AMPHIONLIVE_REV: "7899b258321d95526f1df1a522b6e7b46c6a081d"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: amphion-rt-${{ needs.build.outputs.pack_rev }}
+          path: dist
+      - name: Cache Hugging Face models (keyed on pinned revisions)
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/huggingface
+          key: amphion-models-1e7fdecbdff1a56f3c456e76f87b11258f212919-08c72cad5e2fd0f41730c8bd1f28149585e46361
+      - name: Real-model smoke (run_wav.py + server + real client)
+        continue-on-error: true
+        shell: bash
+        run: scripts/stress/amphion-real-smoke.sh
+        env:
+          PACK_REV: ${{ env.PACK_REV }}
+          ARTIFACT: ${{ env.ARTIFACT }}
+          AMPHIONLIVE_REV: ${{ env.AMPHIONLIVE_REV }}
+          SUMMARY_MD: "${{ github.workspace }}/dist/amphion-smoke.md"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: amphion-smoke
+          path: dist/amphion-smoke.md
+          if-no-files-found: warn
+
+  release:
+    # Release job only on tag pushes (`amphion-rt-*`), never branch builds.
+    if: startsWith(github.ref, 'refs/tags/amphion-rt-')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: amphion-rt-${{ needs.build.outputs.pack_rev }}
+          path: dist
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          rev="${tag#amphion-rt-}"
+          [[ -f "dist/xenon-amphion-rt-${rev}-arm64.tar.gz" ]] || { echo "missing artifact for $rev" >&2; exit 1; }
+          gh release create "$tag" dist/xenon-amphion-rt-${rev}-arm64.tar.gz \
+            dist/xenon-amphion-rt-${rev}-arm64.tar.gz.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "amphion-rt $rev" \
+            --notes "Xenon AmphionLive runtime pack (arm64), pack revision $rev.
+
+          - artifact: xenon-amphion-rt-${rev}-arm64.tar.gz (+ .sha256 sidecar)
+          - pinned upstream AmphionLive commit (amphion-rt/UPSTREAM_REV): 7899b258321d95526f1df1a522b6e7b46c6a081d
+          - relocatable CPython 3.12, pinned wheels, license scan; see the build job summary." \
+          || gh release upload "$tag" dist/xenon-amphion-rt-${rev}-arm64.tar.gz \
+            dist/xenon-amphion-rt-${rev}-arm64.tar.gz.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber

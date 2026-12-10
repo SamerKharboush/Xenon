@@ -1,5 +1,98 @@
 # Releasing Xenon
 
+## Optional AmphionLive runtime pack (`amphion-rt`)
+
+Pipeline voice remains default; AmphionLive is optional Apple Silicon
+(`arm64`, macOS 14+, 16 GB minimum; sizes `1.7b`, `4b`, `9b`; `1.7b` 16–23 GB,
+`4b` 24–35 GB, `9b` 36+ GB; `9b` warns under 32 GB; `AmphionLive needs an
+Apple Silicon Mac` on unsupported systems; installing `amphion-rt` or any
+`amphion-*` component on non-arm64 is refused with that error). Keep model
+`amphion-1.7b`, `amphion-4b`, `amphion-9b`, `amphion-talker-qwen3tts`,
+`frontend_contract.json`, `amphionlive.json`, `frontend_contract_sha256`,
+per-file sha256 + size + URL verified. No invented sha256 / URL / size. Keep
+`schema=2`, `serial=4`; do not alter pinned `amphion-*`.
+
+**`r3` is the first published revision.** `amphion-rt` pins the published
+artifact: `file="xenon-amphion-rt-r3-arm64.tar.gz"`,
+`url="https://github.com/SamerKharboush/Xenon/releases/download/amphion-rt-r3/xenon-amphion-rt-r3-arm64.tar.gz"`,
+`sha256="97388c0dca12e2948529629063400503e191e60dbd54b0b42bde4edba9d50e0a"`,
+`size=126247663`, `archive="tar.gz"`, `dir="amphion-rt"`; sha256 sidecar
+matches; size is the archive byte count; unpacked ~488 MB; tarball root
+`amphion-rt/` containing `UPSTREAM_REV=7899b258321d95526f1df1a522b6e7b46c6a081d`,
+`python/`, `site-packages/`, `mac/`, `LICENSES/`; `licence="mixed permissive CPython PSF-2.0 + deps per LICENSES/"`;
+`licence_url="https://github.com/SamerKharboush/Xenon/releases/tag/amphion-rt-r3"`.
+Apple Silicon only. Placeholder checksums (64 zeros, all-same-char, classic
+`0123456789abcdef` repetition), invalid sha256, empty URL / file, and size=0
+are rejected everywhere; no special-case for `amphion-rt`.
+
+Build real `amphion-rt` on `macos-15` arm64 with
+`scripts/build-amphion-runtime.sh`. Required pinned `python-build-standalone`
+URL + sha256 env `PYTHON_BUILD_STANDALONE_URL` /
+`PYTHON_BUILD_STANDALONE_SHA256`; optional `PYTHON_BUILD_STANDALONE_RELEASE`,
+`PYTHON_BUILD_STANDALONE_ARCHIVE`; `AMPHIONLIVE_REPO_DIR`, `AMPHIONLIVE_REPO_URL`,
+`AMPHIONLIVE_REV=7899b258321d95526f1df1a522b6e7b46c6a081d`. Relocatable CPython
+3.12; `UV_MACOS_VERSION=14`; generated `scripts/amphion-runtime/requirements.in`
+→ `requirements.lock` (main set) plus `requirements-mlx-audio.lock`
+(`mlx-audio==0.6.10`, installed `--no-deps`); `uv pip compile
+--generate-hashes`; `uv pip install --require-hashes`; scoped `pip check`
+(mlx-audio's uninstalled declared deps filtered); `mx.default_device`;
+`mlx`, `mlx-lm`, `mlx-audio` incl. the Qwen3-TTS model class,
+`mac/run_wav.py`; packed + relocated clean-env checks; pack unpacked +
+tarball sizes printed to the job summary; `shellcheck`
+(installed with `brew install shellcheck` in CI; skipped with a notice if brew
+fails — never failing the build); `bash -n`; license gate
+`scripts/amphion-runtime/licence-gate.py`, which fails the job on GPL/AGPL (any
+version) in any installed distribution's `License` / `License-Expression` /
+classifiers and accepts LGPL only for distributions listed in
+`scripts/amphion-runtime/licence-allow.txt` (empty by default), applies
+reviewed unknown-metadata overrides from
+`scripts/amphion-runtime/licence-overrides.txt` (numpy/scipy BSD-3-Clause,
+verified from the wheels' LICENSE files; overrides never apply to
+GPL/LGPL metadata), printing the
+full licence table to the job summary; license preservation (`LICENSE*`,
+`NOTICE*`, `LICENCE*`, `LICENSES/`, `.dist-info/RECORD`, `.dist-info/LICENSE*`,
+`.dist-info/NOTICE*`).
+
+### Publishing a pack revision
+
+`.github/workflows/amphion-runtime.yml` runs on the tag push
+`amphion-rt-rN` (branch pushes to `ci/amphion-rt` and `workflow_dispatch` build
++ smoke only, no release; the release job runs only for tags).
+
+1. **Build + publish**: pushing tag `amphion-rt-rN` makes CI set
+   `PACK_REV=rN` (the tag suffix — never derived from the upstream SHA; branch
+   builds use `ci-<short sha>`), build the pack, record the pinned upstream
+   commit in `amphion-rt/UPSTREAM_REV`, run the license gate + stress gates, and
+   publish a GitHub release whose **tag is the pushed tag exactly**
+   (`amphion-rt-rN`) with assets `xenon-amphion-rt-rN-arm64.tar.gz` +
+   `.sha256`. Release notes carry the upstream `AMPHIONLIVE_REV`.
+2. **Manifest**: copy `sha256`, `size`, `url`, and `file` from the release
+   summary into the `amphion-rt` entry of `src-tauri/assets/pack-manifest.json`,
+   and remove any `_comment` TODO. Keep `schema=2`, `serial=4`. (The `r3`
+   revision above is the first published revision.)
+3. **Bump serial + sign**: bump `serial` in the manifest (no rollback per
+   ADR-0010), then sign it with `scripts/sign-manifest.sh`
+   (`XENON_MANIFEST_KEY`, never committed) and publish via the manifest
+   workflow.
+
+Runtime pack layout: `amphion-rt/python`, `site-packages`, `mac`, `LICENSES`,
+`UPSTREAM_REV`; pinned by the Rust test
+`amphion::tests::amphion_rt_pack_layout_relative_paths_pinned` and
+`src-tauri/src/amphion.rs` (`AMPHION_RUNTIME_UPSTREAM_REV`,
+`AMPHION_SERVER_MODULE`).
+
+Publish only after sha256 + size + file + URL verified, with the license gate
+green and the manifest `serial` bumped + signed per ADR-0010. Keep
+`frontend_contract_sha256` linkage and `mac/run_wav.py`. Real Apple Silicon
+smoke `amphion_live_real_pack_smoke` `#[ignore]`, `cargo test
+amphion_live_real_pack_smoke -- --ignored`; verify `session.ready`,
+`output_sample_rate`, `frame_ms`, `frontend_contract`, `mx.default_device`,
+`mlx`, `mlx-lm`, `mlx-audio`, real output, latency/RSS;
+`docs/stress-report.md`, `docs/adr/0013-amphionlive-runtime-pack.md`,
+`THIRD_PARTY_NOTICES.md`. No claims without output. No Python in app/tests;
+optional pack-local Python only. No commits/pushes from automated tasks unless
+explicitly requested. See ADR-0013 + `FINAL REPORT`.
+
 Xenon ships as a universal (Intel + Apple Silicon) `.dmg`, built by GitHub
 Actions and published to [GitHub Releases](https://github.com/SamerKharboush/Xenon/releases).
 The build is signed with a **stable self-signed identity** when the signing

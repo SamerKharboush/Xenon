@@ -312,6 +312,82 @@ fn is_anthropic_base_url(base_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Voice backend. `pipeline` preserves the existing local VAD/STT→agent→TTS
+/// pipeline; `amphionlive` uses optional AmphionLive-1.0 full duplex.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceEngine {
+    #[default]
+    Pipeline,
+    #[serde(rename = "amphionlive")]
+    AmphionLive,
+}
+
+impl VoiceEngine {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pipeline => "pipeline",
+            Self::AmphionLive => "amphionlive",
+        }
+    }
+}
+
+/// AmphionLive-1.0 model size. Serialized ids match the runtime packs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmphionSize {
+    #[serde(rename = "1.7b")]
+    B1_7,
+    #[serde(rename = "4b")]
+    B4,
+    #[serde(rename = "9b")]
+    B9,
+}
+
+impl Default for AmphionSize {
+    fn default() -> Self {
+        recommend_amphion_size()
+    }
+}
+
+impl AmphionSize {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::B1_7 => "1.7b",
+            Self::B4 => "4b",
+            Self::B9 => "9b",
+        }
+    }
+
+    pub fn component_id(self) -> String {
+        format!("amphion-{}", self.as_str())
+    }
+
+    #[allow(dead_code)]
+    pub fn serde_name(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+pub fn recommend_amphion_size_for_ram(ram_gb: f64) -> AmphionSize {
+    if ram_gb >= 36.0 {
+        AmphionSize::B9
+    } else if ram_gb >= 24.0 {
+        AmphionSize::B4
+    } else {
+        // `amphion_available` still requires at least 16 GiB. On smaller /
+        // unknown machines return the smallest size; onboarding stays hidden.
+        AmphionSize::B1_7
+    }
+}
+
+pub fn recommend_amphion_size() -> AmphionSize {
+    let ram_gb = crate::pack::sysctl_str("hw.memsize")
+        .and_then(|s| crate::pack::parse_ram_gb(&s))
+        .unwrap_or(0.0);
+    recommend_amphion_size_for_ram(ram_gb)
+}
+
 /// One MCP (Model Context Protocol) server the user enabled. Secrets (env
 /// values, HTTP headers) are never stored here: `env_secrets` / `header_secrets`
 /// name the keys whose values live in the Keychain (`mcp:<server>:<NAME>`).
@@ -584,6 +660,13 @@ pub struct XenonConfig {
     #[serde(default)]
     pub system_voice: String,
     // --- duplex voice (local-pack.md §6, issue #14) ---
+    /// Voice backend. Defaults to the existing local pipeline for old configs;
+    /// `amphionlive` is opt-in on supported Apple Silicon Macs.
+    #[serde(default)]
+    pub voice_engine: VoiceEngine,
+    /// AmphionLive-1.0 size: `1.7b`, `4b`, or `9b`.
+    #[serde(default = "recommend_amphion_size")]
+    pub amphion_size: AmphionSize,
     /// Echo cancellation for the open mic: capture through macOS
     /// VoiceProcessingIO (hardware AEC) when available. Falls back to plain
     /// cpal capture (no AEC) when VPIO cannot initialise.
@@ -771,6 +854,8 @@ impl Default for XenonConfig {
             click_to_talk: true,
             wake_model_path: default_wake_model_path(),
             system_voice: String::new(),
+            voice_engine: VoiceEngine::Pipeline,
+            amphion_size: recommend_amphion_size(),
             voice_aec: true,
             voice_barge_in_ms: default_barge_in_ms(),
             voice_backchannel: true,
@@ -812,9 +897,7 @@ pub(crate) fn config_base() -> PathBuf {
     #[cfg(test)]
     let base = TEST_BASE_OVERRIDE
         .with(|o| o.borrow().clone())
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("xenon-test-{}", std::process::id()))
-        });
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("xenon-test-{}", std::process::id())));
     #[cfg(not(test))]
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     base
@@ -995,7 +1078,11 @@ impl XenonConfig {
     /// Escalation count for *today*, rolling the counter over when the stored
     /// day is not today. Pure apart from reading the clock via *today*.
     pub fn escalations_today(&self, today: &str) -> u32 {
-        rollover(&self.reflex_escalation_day, self.reflex_escalation_count, today)
+        rollover(
+            &self.reflex_escalation_day,
+            self.reflex_escalation_count,
+            today,
+        )
     }
 
     /// True when the daily escalation cap is reached (cap 0 = unlimited).
@@ -1131,9 +1218,9 @@ impl XenonConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::SecretStore;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
-    use crate::hub::SecretStore;
 
     #[derive(Default)]
     struct FakeStore {
@@ -1210,7 +1297,8 @@ mod tests {
     }
 
     fn load_temp_config(path: &Path) -> XenonConfig {
-        let mut cfg: XenonConfig = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let mut cfg: XenonConfig =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         cfg.migrate();
         cfg
     }
@@ -1295,15 +1383,28 @@ mod tests {
         cfg.save_to(&path).unwrap();
 
         let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains("sk-plaintext"), "stored provider key must be scrubbed");
-        assert!(!on_disk.contains("sk-header"), "stored header secret must be scrubbed");
+        assert!(
+            !on_disk.contains("sk-plaintext"),
+            "stored provider key must be scrubbed"
+        );
+        assert!(
+            !on_disk.contains("sk-header"),
+            "stored header secret must be scrubbed"
+        );
         assert!(on_disk.contains("sk-env"), "failed env secret must survive");
         assert!(on_disk.contains("keep"));
 
         // In-memory without_secrets keeps the failed value too.
         let stripped = cfg.without_secrets();
-        let demo = stripped.mcp_servers.iter().find(|s| s.name == "demo").unwrap();
-        assert_eq!(demo.env.get("API_TOKEN").map(String::as_str), Some("sk-env"));
+        let demo = stripped
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == "demo")
+            .unwrap();
+        assert_eq!(
+            demo.env.get("API_TOKEN").map(String::as_str),
+            Some("sk-env")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1486,7 +1587,10 @@ mod tests {
         assert_eq!(rollover("2026-12-05", 5, "2026-12-05"), 5);
         assert_eq!(rollover("", 9, "2026-12-05"), 0);
 
-        let mut cfg = XenonConfig { reflex_daily_cap: 2, ..Default::default() };
+        let mut cfg = XenonConfig {
+            reflex_daily_cap: 2,
+            ..Default::default()
+        };
         let today = "2026-12-05";
         assert_eq!(cfg.escalations_today(today), 0);
         assert!(!cfg.cap_reached(today));
@@ -1576,9 +1680,15 @@ mod tests {
         assert_eq!(cfg.pet_name, "Jarvis");
         assert!(cfg.light_sprites, "light_sprites must default to true");
         assert!(cfg.lazy_audio, "lazy_audio must default to true");
-        assert!(cfg.idle_power_saver, "idle_power_saver must default to true");
+        assert!(
+            cfg.idle_power_saver,
+            "idle_power_saver must default to true"
+        );
         // release lane fields: old configs must default cleanly too.
-        assert!(cfg.auto_check_updates, "auto_check_updates must default to true");
+        assert!(
+            cfg.auto_check_updates,
+            "auto_check_updates must default to true"
+        );
         assert_eq!(cfg.last_update_check, 0);
         assert!(cfg.skipped_version.is_none());
     }

@@ -1,0 +1,7 @@
+# Explicit LGPL allow-list for the `amphion-rt` runtime pack.
+#
+# One normalized distribution name (lowercase, as printed by the gate) per
+# line. Only LGPL distributions may appear here; GPL/AGPL are rejected by
+# `scripts/amphion-runtime/licence-gate.py` with no override.
+#
+# Empty: no LGPL distribution is accepted in the runtime pack.

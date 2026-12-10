@@ -1,0 +1,10 @@
+# Licence overrides for distributions whose METADATA Licence field is only a
+# copyright line (or blank) and which therefore fail the gate as "unknown".
+# Each entry was verified against the LICENSE file bundled inside the locked
+# wheel (not from memory). Format: <dist-name> <SPDX> # <source URL>
+# The gate applies an override only when the metadata resolves to "unknown";
+# a GPL/LGPL metadata licence can never be overridden into passing.
+# isodate/addict/hf_transfer were considered here in a previous round but are
+# no longer in the dependency closure, so they need no entry.
+numpy BSD-3-Clause # https://pypi.org/project/numpy/2.3.5/ (LICENSE.txt in wheel: 3-condition BSD)
+scipy BSD-3-Clause # https://pypi.org/project/scipy/1.18.1/ (LICENSE.txt in wheel: 3-condition BSD)

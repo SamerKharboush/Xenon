@@ -1,4 +1,5 @@
 mod agent;
+mod amphion;
 mod app_data;
 mod audio;
 mod audio_dsp;
@@ -33,10 +34,10 @@ mod tts;
 mod ui;
 mod updater;
 mod voice;
-mod webtools;
 #[cfg(target_os = "macos")]
 mod vpio;
 mod vpio_out;
+mod webtools;
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime as TauriRuntime};
@@ -73,7 +74,9 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()?
     } else {
-        tokio::runtime::Builder::new_multi_thread().enable_all().build()?
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
     };
     tauri::async_runtime::set(rt.handle().clone());
 
@@ -87,10 +90,40 @@ fn main() -> anyhow::Result<()> {
     // the Tauri builder so no window/tray flashes.
     if std::env::args().any(|a| a == "--permissions") {
         let perms = permissions::get_permissions();
-        println!("Accessibility: {}", if perms.accessibility.granted { "✓ granted" } else { "✗ denied" });
-        println!("Screen Recording: {}", if perms.screen_recording.granted { "✓ granted" } else { "✗ denied" });
-        println!("Input Monitoring: {}", if perms.input_monitoring.state == "not-needed" { "— not needed" } else if perms.input_monitoring.granted { "✓ granted" } else { "✗ denied" });
-        println!("Microphone: {}", if perms.microphone.granted { "✓ granted" } else { "✗ not determined" });
+        println!(
+            "Accessibility: {}",
+            if perms.accessibility.granted {
+                "✓ granted"
+            } else {
+                "✗ denied"
+            }
+        );
+        println!(
+            "Screen Recording: {}",
+            if perms.screen_recording.granted {
+                "✓ granted"
+            } else {
+                "✗ denied"
+            }
+        );
+        println!(
+            "Input Monitoring: {}",
+            if perms.input_monitoring.state == "not-needed" {
+                "— not needed"
+            } else if perms.input_monitoring.granted {
+                "✓ granted"
+            } else {
+                "✗ denied"
+            }
+        );
+        println!(
+            "Microphone: {}",
+            if perms.microphone.granted {
+                "✓ granted"
+            } else {
+                "✗ not determined"
+            }
+        );
         std::process::exit(0);
     }
 
@@ -232,10 +265,8 @@ fn main() -> anyhow::Result<()> {
 
             // Reflex engine manager (spec §4.2). Auto-start at launch only
             // when enabled AND installed; always off the UI thread.
-            let engine_mgr = engine::EngineManager::new(
-                Some(app.handle().clone()),
-                Some(config.clone()),
-            );
+            let engine_mgr =
+                engine::EngineManager::new(Some(app.handle().clone()), Some(config.clone()));
             let autostart = reflex_enabled && engine::installed_engine().is_some();
             app.manage(engine_mgr.clone());
             app.manage(pack::PackManager::new());
@@ -246,7 +277,9 @@ fn main() -> anyhow::Result<()> {
                 let outcome = pack_remote::check_remote(false).await;
                 match outcome {
                     pack_remote::CheckOutcome::Rejected(_)
-                    | pack_remote::CheckOutcome::FetchFailed(_) => log::info!("{}", outcome.message()),
+                    | pack_remote::CheckOutcome::FetchFailed(_) => {
+                        log::info!("{}", outcome.message())
+                    }
                     _ => log::info!("pack manifest: {}", outcome.message()),
                 }
             });
@@ -342,6 +375,11 @@ fn main() -> anyhow::Result<()> {
             pack::pack_install,
             pack::pack_cancel,
             pack::pack_remove,
+            amphion::amphion_install,
+            amphion::amphion_remove,
+            amphion::amphion_status,
+            amphion::amphion_available,
+            amphion::amphion_recommend_size,
             pack_remote::pack_check_updates,
         ])
         .build(tauri::generate_context!())
@@ -354,6 +392,7 @@ fn main() -> anyhow::Result<()> {
                 if let Some(mgr) = app_handle.try_state::<std::sync::Arc<engine::EngineManager>>() {
                     tauri::async_runtime::block_on(mgr.shutdown());
                 }
+                tauri::async_runtime::block_on(amphion::shutdown());
             }
         });
 
@@ -368,13 +407,24 @@ fn setup_tray(app: &tauri::App) -> anyhow::Result<()> {
     let talk_item = MenuItem::with_id(app, "talk", "Talk", true, None::<&str>)?;
     let type_item = MenuItem::with_id(app, "type", "Type a message…", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
-    let check_item = MenuItem::with_id(app, "check-updates", "Check for Updates…", true, None::<&str>)?;
+    let check_item = MenuItem::with_id(
+        app,
+        "check-updates",
+        "Check for Updates…",
+        true,
+        None::<&str>,
+    )?;
     let support_item = MenuItem::with_id(app, "support", "Support Xenon ♥", true, None::<&str>)?;
     let escalations_item =
         MenuItem::with_id(app, "escalations", "Escalations today", false, None::<&str>)?;
     // Local-pack status at the top (disabled); text updated by pack::*.
-    let pack_status_item =
-        MenuItem::with_id(app, "pack-status", "Local pack: ready ✓", false, None::<&str>)?;
+    let pack_status_item = MenuItem::with_id(
+        app,
+        "pack-status",
+        "Local pack: ready ✓",
+        false,
+        None::<&str>,
+    )?;
     // Deep link: Settings → Local pack.
     let pack_open_item =
         MenuItem::with_id(app, "pack-open", "Open Local pack…", true, None::<&str>)?;

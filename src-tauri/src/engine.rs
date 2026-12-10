@@ -888,18 +888,33 @@ fn dev_override(var: &str) -> Option<PathBuf> {
     (cfg!(debug_assertions) || sibling_real_sha(&p)).then_some(p)
 }
 
-/// True when `<path>.sha256` exists and holds a real 64-hex digest.
+/// A real sha256: 64 hex chars, not a placeholder (all-same-char or the
+/// classic `0123456789abcdef` repetition).
+fn is_real_sha256(sha: &str) -> bool {
+    let s = sha.trim();
+    if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    let first = lower.as_bytes()[0];
+    if lower.as_bytes().iter().all(|&b| b == first) {
+        return false;
+    }
+    lower != "0123456789abcdef".repeat(4)
+}
+
+/// True when `<path>.sha256` exists and holds a real (non-placeholder) digest.
 fn sibling_real_sha(p: &Path) -> bool {
     let Ok(s) = std::fs::read_to_string(PathBuf::from(format!("{}.sha256", p.display()))) else {
         return false;
     };
     let h = s.split_whitespace().next().unwrap_or("");
-    h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())
+    is_real_sha256(h)
 }
 
 /// Refuse to install when the manifest checksum is missing/placeholder.
 fn require_real_sha(sha: &str, what: &str) -> Result<()> {
-    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_real_sha256(sha) {
         bail!("{what} checksum missing from manifest");
     }
     Ok(())
@@ -963,11 +978,36 @@ pub(crate) async fn download_verified_cancellable(
     progress: &mut (dyn FnMut(u64, u64) + Send),
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<()> {
+    download_verified_cancellable_with_partial(url, dest, expected, progress, cancel, ".part").await
+}
+
+/// Same verified atomic download as [`download_verified_cancellable`], with a
+/// per-file partial suffix. `kind=duplex` uses `.partial`; other packs retain
+/// `.part`. The `.partial`/`.part` is renamed only after SHA-256 verifies.
+pub(crate) async fn download_verified_cancellable_partial(
+    url: &str,
+    dest: &Path,
+    expected: Option<&str>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<()> {
+    download_verified_cancellable_with_partial(url, dest, expected, progress, cancel, ".partial")
+        .await
+}
+
+async fn download_verified_cancellable_with_partial(
+    url: &str,
+    dest: &Path,
+    expected: Option<&str>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    partial_suffix: &str,
+) -> Result<()> {
     use futures_util::StreamExt;
     use std::io::{Seek, SeekFrom, Write};
 
     let mut part = dest.as_os_str().to_os_string();
-    part.push(".part");
+    part.push(partial_suffix);
     let part = PathBuf::from(part);
 
     let mut file = std::fs::OpenOptions::new()
@@ -1625,6 +1665,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Placeholder checksums (64 zeros, all-same-char, classic counting,
+    /// invalid hex, empty) are rejected; no invented hashes anywhere.
+    #[test]
+    fn require_real_sha_rejects_placeholders() {
+        for sha in [
+            "0".repeat(64),
+            "f".repeat(64),
+            "a".repeat(64),
+            "0123456789abcdef".repeat(4),
+            "TODO".into(),
+            String::new(),
+            "0".repeat(63),
+        ] {
+            let err = require_real_sha(&sha, "test").unwrap_err();
+            assert!(
+                err.to_string().contains("checksum missing from manifest"),
+                "sha={sha:?}: {err}"
+            );
+        }
+        let valid = "a".repeat(63) + "b";
+        require_real_sha(&valid, "test").unwrap();
+    }
+
     /// requires_accept models always need accept_licence at install time.
     #[tokio::test]
     async fn install_requires_licence_accept() {
@@ -1657,12 +1720,21 @@ mod tests {
         assert_eq!(dev_override("XENON_ENGINE_PACK"), Some(pack.clone()));
 
         // Real 64-hex sibling: honoured even in release.
+        let real = "a".repeat(63) + "b";
+        std::fs::write(
+            PathBuf::from(format!("{}.sha256", pack.display())),
+            real,
+        )
+        .unwrap();
+        assert!(sibling_real_sha(&pack));
+
+        // Placeholder sibling: not real (release would refuse the override).
         std::fs::write(
             PathBuf::from(format!("{}.sha256", pack.display())),
             "a".repeat(64),
         )
         .unwrap();
-        assert!(sibling_real_sha(&pack));
+        assert!(!sibling_real_sha(&pack));
 
         // Placeholder sibling: not real (release would refuse the override).
         std::fs::write(

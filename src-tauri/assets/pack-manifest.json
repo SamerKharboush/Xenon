@@ -1,7 +1,7 @@
 {
   "//": "Local pack manifest v2 (docs/specs/local-pack.md §3). Single source of truth: engine + every downloadable component. engine::manifest() derives its model list from the kind=reflex components below. sha256/size for voice files cross-checked against the Hugging Face LFS oids; the Kokoro tarball was hashed from the GitHub release asset.",
   "schema": 2,
-  "serial": 3,
+  "serial": 4,
   "issued": "2026-12-05",
   "engine": {
     "tag": "b12977-r2",
@@ -117,6 +117,558 @@
       "size": 1107409472,
       "licence": "Apache-2.0",
       "licence_url": "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/blob/main/LICENSE"
+    },
+    {
+      "id": "amphion-1.7b",
+      "kind": "duplex",
+      "name": "AmphionLive-1.0 1.7B (Apple Silicon)",
+      "file": "",
+      "url": "",
+      "sha256": "",
+      "size": 3790180942,
+      "files": [
+        {
+          "file": "LICENSE",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358
+        },
+        {
+          "file": "LICENSE-BASE-QWEN.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/LICENSE-BASE-QWEN.txt",
+          "sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+          "size": 11343
+        },
+        {
+          "file": "LICENSE-ENCODER.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/LICENSE-ENCODER.txt",
+          "sha256": "be21b29b1c69af5b4a4e60a6bd7bc933eec374e52be29d1ebb9e6a17a6588491",
+          "size": 2629
+        },
+        {
+          "file": "LICENSE-MIMO.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/LICENSE-MIMO.txt",
+          "sha256": "cc1bfe06c8a1e496a99ade12a095bebc8fa564b2361c019cef251c332e48a052",
+          "size": 1128
+        },
+        {
+          "file": "NOTICE",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/NOTICE",
+          "sha256": "8f08230ec1bec5f0b878c35b20a4c75894aa49673cb1cd15fa933858c637ea31",
+          "size": 472
+        },
+        {
+          "file": "NOTICE-BASE.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/NOTICE-BASE.txt",
+          "sha256": "53961a1040f5036beaf24df8010ff7937ffe7649dff83e32fbe803774f8534d2",
+          "size": 225
+        },
+        {
+          "file": "amphionlive.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/amphionlive.json",
+          "sha256": "951f3d3afccd56e67e942cb8698eeb45d1c449dbff0dd1335242ddf3c533019b",
+          "size": 1689
+        },
+        {
+          "file": "duplex_heads.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/duplex_heads.safetensors",
+          "sha256": "ba141e01ed384a4b0084d1cb9a2b2e9cc943b6dd4cb1af6977ecf389ad9c0960",
+          "size": 373811147
+        },
+        {
+          "file": "encoder/config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/encoder/config.json",
+          "sha256": "62d186fd91f518e00e7867500f1f5819225e8ee95ea3e21b546514bf2048e845",
+          "size": 1376
+        },
+        {
+          "file": "encoder/encoder_mlx.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/encoder/encoder_mlx.safetensors",
+          "sha256": "0a7cc885c0350d9c051451d289b9ce0a7acf02c4c3ceb87f39206b46841332e7",
+          "size": 2436634577
+        },
+        {
+          "file": "encoder/mel_filters.npy",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/encoder/mel_filters.npy",
+          "sha256": "ce607f7ae1ce68fd01c02e1177fb1d11ee209c6176d35e47011917ca7d9cd4f2",
+          "size": 131712
+        },
+        {
+          "file": "encoder/processor_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/encoder/processor_config.json",
+          "sha256": "ec47870f1091ea4f25539208387b45b902c92d0e3f997a30061ef88f73437ab0",
+          "size": 2519
+        },
+        {
+          "file": "frontend_contract.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/frontend_contract.json",
+          "sha256": "53f92ba03c80a2eb273121f01ee0045940c95e520ea894e04bcaca3014ddd952",
+          "size": 4851
+        },
+        {
+          "file": "serving_delegation_prompts_v5_1.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/serving_delegation_prompts_v5_1.json",
+          "sha256": "28beab1ac50085eca5be437f59b6d1c0e6aab4a0c9f0339ff574ed5fd9ed345b",
+          "size": 1276
+        },
+        {
+          "file": "system_prompts_zh.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/system_prompts_zh.json",
+          "sha256": "5d0272b0da593ecbcd1e85da54c81a77c089019bb5a256b14aa5eea1b4831c6a",
+          "size": 4778
+        },
+        {
+          "file": "thinker_mlx/chat_template.jinja",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/thinker_mlx/chat_template.jinja",
+          "sha256": "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63",
+          "size": 3916
+        },
+        {
+          "file": "thinker_mlx/config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/thinker_mlx/config.json",
+          "sha256": "dcc20afa15b7c7b7d1d32bcc4fa8a5f7c2ffce4b81129c1320724cfad97f8c36",
+          "size": 1837
+        },
+        {
+          "file": "thinker_mlx/generation_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/thinker_mlx/generation_config.json",
+          "sha256": "5292414bc5c987a1498cf50e6370ecf4939f451e023c74bb3facbdce8445a153",
+          "size": 214
+        },
+        {
+          "file": "thinker_mlx/model.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/thinker_mlx/model.safetensors",
+          "sha256": "5a0da6913742629a39c33f0e5d272b3d383bb7b3b902b609442159ee56042098",
+          "size": 968080210
+        },
+        {
+          "file": "thinker_mlx/model.safetensors.index.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/thinker_mlx/model.safetensors.index.json",
+          "sha256": "b2e5b0437ba3dd97c262018713af2fea5c010a8a95d6e24ee6dd045f4cac8ce0",
+          "size": 49771
+        },
+        {
+          "file": "thinker_mlx/tokenizer.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/thinker_mlx/tokenizer.json",
+          "sha256": "bcf03774334462d6e34b5005cb11120a62275f146ee2953e68731ecdbce84fbb",
+          "size": 11423222
+        },
+        {
+          "file": "thinker_mlx/tokenizer_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/resolve/1e7fdecbdff1a56f3c456e76f87b11258f212919/thinker_mlx/tokenizer_config.json",
+          "sha256": "1cc816812993bff176eb4f7495433b736f06fba9b6e7b05cac7b4a1780650c95",
+          "size": 692
+        }
+      ],
+      "licence": "Apache-2.0 + model licenses",
+      "licence_url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-1.7B-MLX-4bit/blob/1e7fdecbdff1a56f3c456e76f87b11258f212919/LICENSE"
+    },
+    {
+      "id": "amphion-4b",
+      "kind": "duplex",
+      "name": "AmphionLive-1.0 4B (Apple Silicon)",
+      "file": "",
+      "url": "",
+      "sha256": "",
+      "size": 5105091318,
+      "files": [
+        {
+          "file": "LICENSE",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358
+        },
+        {
+          "file": "LICENSE-BASE-QWEN.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/LICENSE-BASE-QWEN.txt",
+          "sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+          "size": 11343
+        },
+        {
+          "file": "LICENSE-ENCODER.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/LICENSE-ENCODER.txt",
+          "sha256": "be21b29b1c69af5b4a4e60a6bd7bc933eec374e52be29d1ebb9e6a17a6588491",
+          "size": 2629
+        },
+        {
+          "file": "LICENSE-MIMO.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/LICENSE-MIMO.txt",
+          "sha256": "cc1bfe06c8a1e496a99ade12a095bebc8fa564b2361c019cef251c332e48a052",
+          "size": 1128
+        },
+        {
+          "file": "NOTICE",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/NOTICE",
+          "sha256": "b9e85ccd66a226e27e82cfa3de847224cd5238b7886c7d946a28f266ac05c862",
+          "size": 470
+        },
+        {
+          "file": "NOTICE-BASE.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/NOTICE-BASE.txt",
+          "sha256": "9b824f47a9a0abb6bbb0ddad167f9a58dfb154a6100edd1d3163ef9d747d79a1",
+          "size": 223
+        },
+        {
+          "file": "amphionlive.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/amphionlive.json",
+          "sha256": "ce2c29b29067bd7266904af23d93e0c047c6fc5a5b3760f06cc5283247b9ca36",
+          "size": 1685
+        },
+        {
+          "file": "duplex_heads.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/duplex_heads.safetensors",
+          "sha256": "12e90c8389149ca9cc3f226df4f9df41caf7d9ccaa9b906bc3ea0851b457ca68",
+          "size": 393764811
+        },
+        {
+          "file": "encoder/config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/encoder/config.json",
+          "sha256": "62d186fd91f518e00e7867500f1f5819225e8ee95ea3e21b546514bf2048e845",
+          "size": 1376
+        },
+        {
+          "file": "encoder/encoder_mlx.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/encoder/encoder_mlx.safetensors",
+          "sha256": "0a7cc885c0350d9c051451d289b9ce0a7acf02c4c3ceb87f39206b46841332e7",
+          "size": 2436634577
+        },
+        {
+          "file": "encoder/mel_filters.npy",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/encoder/mel_filters.npy",
+          "sha256": "ce607f7ae1ce68fd01c02e1177fb1d11ee209c6176d35e47011917ca7d9cd4f2",
+          "size": 131712
+        },
+        {
+          "file": "encoder/processor_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/encoder/processor_config.json",
+          "sha256": "ec47870f1091ea4f25539208387b45b902c92d0e3f997a30061ef88f73437ab0",
+          "size": 2519
+        },
+        {
+          "file": "frontend_contract.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/frontend_contract.json",
+          "sha256": "53f92ba03c80a2eb273121f01ee0045940c95e520ea894e04bcaca3014ddd952",
+          "size": 4851
+        },
+        {
+          "file": "serving_delegation_prompts_v5_1.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/serving_delegation_prompts_v5_1.json",
+          "sha256": "28beab1ac50085eca5be437f59b6d1c0e6aab4a0c9f0339ff574ed5fd9ed345b",
+          "size": 1276
+        },
+        {
+          "file": "system_prompts_zh.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/system_prompts_zh.json",
+          "sha256": "5d0272b0da593ecbcd1e85da54c81a77c089019bb5a256b14aa5eea1b4831c6a",
+          "size": 4778
+        },
+        {
+          "file": "thinker_mlx/chat_template.jinja",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/thinker_mlx/chat_template.jinja",
+          "sha256": "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63",
+          "size": 3916
+        },
+        {
+          "file": "thinker_mlx/config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/thinker_mlx/config.json",
+          "sha256": "94aaf205ed4db4507dca4951d064a09f0ac7799aa789387fc7b78fffd006e403",
+          "size": 2045
+        },
+        {
+          "file": "thinker_mlx/generation_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/thinker_mlx/generation_config.json",
+          "sha256": "5292414bc5c987a1498cf50e6370ecf4939f451e023c74bb3facbdce8445a153",
+          "size": 214
+        },
+        {
+          "file": "thinker_mlx/model.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/thinker_mlx/model.safetensors",
+          "sha256": "4e3ea12e23aa05839cb60a8f6840c6997dfb04dd54a908927c26371a3c4602da",
+          "size": 2263022529
+        },
+        {
+          "file": "thinker_mlx/model.safetensors.index.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/thinker_mlx/model.safetensors.index.json",
+          "sha256": "388d811b8b7c2608dd04cce1bcb04a8bf715d19b42790894e6d3427ff429a777",
+          "size": 63964
+        },
+        {
+          "file": "thinker_mlx/tokenizer.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/thinker_mlx/tokenizer.json",
+          "sha256": "bcf03774334462d6e34b5005cb11120a62275f146ee2953e68731ecdbce84fbb",
+          "size": 11423222
+        },
+        {
+          "file": "thinker_mlx/tokenizer_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/resolve/3bba4cb7d70af540fda3fcaeba8b416eff425247/thinker_mlx/tokenizer_config.json",
+          "sha256": "1cc816812993bff176eb4f7495433b736f06fba9b6e7b05cac7b4a1780650c95",
+          "size": 692
+        }
+      ],
+      "licence": "Apache-2.0 + model licenses",
+      "licence_url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-4B-MLX-4bit/blob/3bba4cb7d70af540fda3fcaeba8b416eff425247/LICENSE"
+    },
+    {
+      "id": "amphion-9b",
+      "kind": "duplex",
+      "name": "AmphionLive-1.0 9B (Apple Silicon)",
+      "file": "",
+      "url": "",
+      "sha256": "",
+      "size": 7969835427,
+      "files": [
+        {
+          "file": "LICENSE",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358
+        },
+        {
+          "file": "LICENSE-ENCODER.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/LICENSE-ENCODER.txt",
+          "sha256": "be21b29b1c69af5b4a4e60a6bd7bc933eec374e52be29d1ebb9e6a17a6588491",
+          "size": 2629
+        },
+        {
+          "file": "LICENSE-MIMO.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/LICENSE-MIMO.txt",
+          "sha256": "cc1bfe06c8a1e496a99ade12a095bebc8fa564b2361c019cef251c332e48a052",
+          "size": 1128
+        },
+        {
+          "file": "NOTICE",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/NOTICE",
+          "sha256": "a4a46dd5b14c224c41cf4ca823d1d95cb9c3e98dbe53816160ccea83dd31f4e7",
+          "size": 494
+        },
+        {
+          "file": "NOTICE-BASE.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/NOTICE-BASE.txt",
+          "sha256": "92d7e51aba669396c6ca9425b619f7354e88e0e68d5fec38e21a63279e9d9ba2",
+          "size": 247
+        },
+        {
+          "file": "amphionlive.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/amphionlive.json",
+          "sha256": "7fd49aec52740bbbd44185cff0980dc080172a7544fda31875899170159e55b7",
+          "size": 1715
+        },
+        {
+          "file": "duplex_heads.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/duplex_heads.safetensors",
+          "sha256": "14b27ff89d6ef8adc1bf8016314b3169d76df689abc4392e5f9d63aab3fb5cf3",
+          "size": 466208715
+        },
+        {
+          "file": "encoder/config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/encoder/config.json",
+          "sha256": "62d186fd91f518e00e7867500f1f5819225e8ee95ea3e21b546514bf2048e845",
+          "size": 1376
+        },
+        {
+          "file": "encoder/encoder_mlx.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/encoder/encoder_mlx.safetensors",
+          "sha256": "0a7cc885c0350d9c051451d289b9ce0a7acf02c4c3ceb87f39206b46841332e7",
+          "size": 2436634577
+        },
+        {
+          "file": "encoder/mel_filters.npy",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/encoder/mel_filters.npy",
+          "sha256": "ce607f7ae1ce68fd01c02e1177fb1d11ee209c6176d35e47011917ca7d9cd4f2",
+          "size": 131712
+        },
+        {
+          "file": "encoder/processor_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/encoder/processor_config.json",
+          "sha256": "ec47870f1091ea4f25539208387b45b902c92d0e3f997a30061ef88f73437ab0",
+          "size": 2519
+        },
+        {
+          "file": "frontend_contract.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/frontend_contract.json",
+          "sha256": "53f92ba03c80a2eb273121f01ee0045940c95e520ea894e04bcaca3014ddd952",
+          "size": 4851
+        },
+        {
+          "file": "serving_delegation_prompts_v5_1.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/serving_delegation_prompts_v5_1.json",
+          "sha256": "28beab1ac50085eca5be437f59b6d1c0e6aab4a0c9f0339ff574ed5fd9ed345b",
+          "size": 1276
+        },
+        {
+          "file": "system_prompts_zh.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/system_prompts_zh.json",
+          "sha256": "5d0272b0da593ecbcd1e85da54c81a77c089019bb5a256b14aa5eea1b4831c6a",
+          "size": 4778
+        },
+        {
+          "file": "thinker_mlx/added_tokens.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/added_tokens.json",
+          "sha256": "e5f9bfb644ead13bd36dd6cfc41553a93b7c264c0a2e1ac67d033aa8250c8538",
+          "size": 904
+        },
+        {
+          "file": "thinker_mlx/chat_template.jinja",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/chat_template.jinja",
+          "sha256": "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63",
+          "size": 3916
+        },
+        {
+          "file": "thinker_mlx/config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/config.json",
+          "sha256": "65f4dc5a6c528ab16dd69849411cfc4577a6b02a4c3f775a6c2ee2f6af87f7ef",
+          "size": 2165
+        },
+        {
+          "file": "thinker_mlx/generation_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/generation_config.json",
+          "sha256": "cde05246e60160302c49ac904fbc45365d4a98b16e003b4a1ee15cfc7315bd92",
+          "size": 162
+        },
+        {
+          "file": "thinker_mlx/merges.txt",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/merges.txt",
+          "sha256": "3bd640ba6d8da8f5844f3548b7e2184fc664dd670e1447e425a48dbaaad1ef43",
+          "size": 3353273
+        },
+        {
+          "file": "thinker_mlx/model.safetensors",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/model.safetensors",
+          "sha256": "137deec3a17d554619ccb28dae2d27f6a78ead7de2be93028ea75021b5cffaf4",
+          "size": 5038161163
+        },
+        {
+          "file": "thinker_mlx/model.safetensors.index.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/model.safetensors.index.json",
+          "sha256": "215f9abadc1cea4d465b01c036dffcac5a84c2fb2386777863eff6928b91ed0b",
+          "size": 81194
+        },
+        {
+          "file": "thinker_mlx/special_tokens_map.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/special_tokens_map.json",
+          "sha256": "4140bdcbe46617b8dd9012d34ef3cd17e040fb1bd6022e7799cb19a56c444096",
+          "size": 292
+        },
+        {
+          "file": "thinker_mlx/tokenizer.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/tokenizer.json",
+          "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+          "size": 19989325
+        },
+        {
+          "file": "thinker_mlx/tokenizer_config.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/tokenizer_config.json",
+          "sha256": "7488550a894dcf741616126e322ea31d66cf9457b59ec5825f4c7efdced421f8",
+          "size": 1164
+        },
+        {
+          "file": "thinker_mlx/vocab.json",
+          "url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/resolve/6381356f3e4b949c771a06bf9ffbcf9768551999/thinker_mlx/vocab.json",
+          "sha256": "4ab0d5c096294054b66444a116a20baf6e29998fc1fae410ffe4b6fadbc56b5c",
+          "size": 5234494
+        }
+      ],
+      "licence": "Apache-2.0 + model licenses",
+      "licence_url": "https://huggingface.co/AmphionLive/AmphionLive-1.0-9B-MLX-4bit/blob/6381356f3e4b949c771a06bf9ffbcf9768551999/LICENSE"
+    },
+    {
+      "id": "amphion-talker-qwen3tts",
+      "kind": "duplex",
+      "name": "AmphionLive Qwen3-TTS talker",
+      "file": "",
+      "url": "",
+      "sha256": "",
+      "size": 1693602151,
+      "files": [
+        {
+          "file": "config.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/config.json",
+          "sha256": "612cb591b44547319e5c68a78c0e93e4defb57882a4aa9ef5f06cc2f071ed036",
+          "size": 6058
+        },
+        {
+          "file": "generation_config.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/generation_config.json",
+          "sha256": "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa",
+          "size": 245
+        },
+        {
+          "file": "merges.txt",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/merges.txt",
+          "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+          "size": 1671839
+        },
+        {
+          "file": "model.safetensors",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/model.safetensors",
+          "sha256": "4ab02a20be381700f6e73dbb5efdc424cadf9f1d0652cbffd662872ea41e296a",
+          "size": 1006772520
+        },
+        {
+          "file": "model.safetensors.index.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/model.safetensors.index.json",
+          "sha256": "f3b84ec5c1b38220008c3a300b8a73502f7d4ec67b232e0193d9376909fc4e3e",
+          "size": 71447
+        },
+        {
+          "file": "preprocessor_config.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/preprocessor_config.json",
+          "sha256": "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119",
+          "size": 127
+        },
+        {
+          "file": "speech_tokenizer/config.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/speech_tokenizer/config.json",
+          "sha256": "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167",
+          "size": 2336
+        },
+        {
+          "file": "speech_tokenizer/configuration.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/speech_tokenizer/configuration.json",
+          "sha256": "6bc26d64eb5024b4d1dab5a52371958b429256d6c9d59787f1f5294a54e0cebd",
+          "size": 76
+        },
+        {
+          "file": "speech_tokenizer/model.safetensors",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/speech_tokenizer/model.safetensors",
+          "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258",
+          "size": 682293092
+        },
+        {
+          "file": "speech_tokenizer/preprocessor_config.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/speech_tokenizer/preprocessor_config.json",
+          "sha256": "fcb3805e597e786d4067706e602f6688524640f8d3396790e2e09b5942fcbdfb",
+          "size": 234
+        },
+        {
+          "file": "tokenizer_config.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/tokenizer_config.json",
+          "sha256": "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670",
+          "size": 7344
+        },
+        {
+          "file": "vocab.json",
+          "url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/resolve/08c72cad5e2fd0f41730c8bd1f28149585e46361/vocab.json",
+          "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+          "size": 2776833
+        }
+      ],
+      "licence": "Apache-2.0",
+      "licence_url": "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit/blob/08c72cad5e2fd0f41730c8bd1f28149585e46361/README.md"
+    },
+    {
+      "id": "amphion-rt",
+      "kind": "duplex",
+      "name": "AmphionLive runtime (Apple Silicon)",
+      "file": "xenon-amphion-rt-r3-arm64.tar.gz",
+      "url": "https://github.com/SamerKharboush/Xenon/releases/download/amphion-rt-r3/xenon-amphion-rt-r3-arm64.tar.gz",
+      "sha256": "97388c0dca12e2948529629063400503e191e60dbd54b0b42bde4edba9d50e0a",
+      "size": 126247663,
+      "files": [],
+      "archive": "tar.gz",
+      "dir": "amphion-rt",
+      "licence": "mixed permissive CPython PSF-2.0 + deps per LICENSES/",
+      "licence_url": "https://github.com/SamerKharboush/Xenon/releases/tag/amphion-rt-r3"
     }
   ],
   "tiers": {

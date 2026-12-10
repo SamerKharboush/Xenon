@@ -486,3 +486,210 @@ change (physical cores via `engine::physical_cores()`, was logical
 - `cargo test -- --ignored tts_kokoro_synthesizes_hello`: PASS — synthesized
   35352 samples @ 24000 Hz (real Kokoro).
 - Full soak exercised real whisper + Kokoro + engine sidecar for 834 s.
+
+## AmphionLive p23 / AmphionLive-1.0 checkpoint (2026-12-09, measured)
+
+Host: x86_64 Intel Xeon E5-2697 v2, macOS 15.8, 64 GiB — not Apple Silicon,
+so all numbers below are mock-server numbers, not real-model numbers.
+Branch `feat/amphionlive`, uncommitted. Optional `voice_engine="amphionlive"`,
+sizes `1.7b` / `4b` / `9b`, components `amphion-rt`, `amphion-1.7b`, `amphion-4b`,
+`amphion-9b`, `amphion-talker-qwen3tts`; `schema=2`, `serial=4`; protocol
+`duplex_v5_1`; pipeline default + per-session pipeline fallback; optional
+`delegate` / `memory` built-ins; `Role::Thinker` escalation.
+
+### Harness
+
+`scripts/stress/amphion-stress.sh` builds `amphion_stress` +
+`amphion_mock_server`, exports `XENON_AMPHION_TEST_SERVER_BIN` (mock binary)
+and `AMPHION_MOCK_MODEL_MS=25` by default, and forwards
+`--quick` (25 iterations, 60 s soak), `--scenario NAME`, `--iterations N`,
+`--soak-secs N` (default 600), `--list`. The binary prints a results table
+(p50 / p95 / max / runs / budget / result), min + raw samples per metric,
+`panics=`, `ring_overruns=`, and RSS start/peak/end/growth over the soak
+window (peak sampled every 10 s). It exits non-zero on budget breach
+(`first_audio_overhead` p95 > 30 ms, `barge_in` p95 > 50 ms), any panic,
+any ring overrun, or RSS growth > 10%.
+
+Measurements are real paths against the mock server: supervised session
+start (`AmphionServer::start` + `/healthz` + websocket `session.ready`),
+unsupervised start (direct mock spawn + connect retry), first output PCM
+(direct websocket to first Binary frame, mock model ms subtracted),
+barge-in flush (`yield` -> `flush_stop` on `RingSink`/`Tts`), `delegate` /
+`cancel` (`tool_call` -> `tool_response` via `DelegateManager` + mock
+provider), kill-once restart (`Amphion::run` respawn within restart budget),
+three crashes -> `PipelineFallback`, concurrent session rejection, and a
+real-time soak (80 ms audio frames in, 1 s periodic `memory` tool calls;
+mock drains client input concurrently so the client's send pipe cannot
+back up and inflate RSS — an earlier non-draining mock inflated soak RSS
+growth to 52%, all of it queued audio frames in the harness process).
+
+### Results — full run (`scripts/stress/amphion-stress.sh`, exit 0)
+
+| metric | p50 ms | p95 ms | max ms | runs | budget | result |
+| --- | --- | --- | --- | --- | --- | --- |
+| delegate | 0 ms | 0 ms | 2 ms | 100 | - | PASS |
+| cancel | 0 ms | 0 ms | 0 ms | 100 | - | PASS |
+| session_start_supervised | 310 ms | 386 ms | 386 ms | 5 | - | PASS |
+| session_start | 307 ms | 386 ms | 386 ms | 10 | - | PASS |
+| session_start_unsupervised | 147 ms | 150 ms | 150 ms | 5 | - | PASS |
+| first_audio_total | 27 ms | 28 ms | 28 ms | 100 | - | PASS |
+| first_audio_mock_model | 25 ms | 25 ms | 25 ms | 100 | - | PASS |
+| first_audio_overhead | 2 ms | 3 ms | 3 ms | 100 | 30 | PASS |
+| barge_in | 1 ms | 1 ms | 1 ms | 200 | 50 | PASS |
+| kill_restart | 1084 ms | 1084 ms | 1084 ms | 1 | - | PASS |
+| restart | 1084 ms | 1084 ms | 1084 ms | 1 | - | PASS |
+| three_crashes | 2933 ms | 2933 ms | 2933 ms | 1 | - | PASS |
+| concurrency | 0 ms | 0 ms | 0 ms | 1 | - | PASS |
+| soak | 600504 ms | 600504 ms | 600504 ms | 1 | - | PASS |
+
+`panics=0`, `ring_overruns=0`,
+`RSS start_kb=30440 peak_kb=30800 end_kb=30800 growth_pct=1%`, `PASS stress`.
+Quick run (`--quick`, 25 iterations, 60 s soak): `PASS stress`,
+`first_audio_overhead` p95 2 ms, `barge_in` p95 1 ms, panics 0,
+ring_overruns 0, RSS growth 0%. Every other `--scenario` arm
+(`streaming`, `tool`, `memory`, `interrupt`, `cancel`, `invalid`,
+`no_provider`, `long`, `unicode`, `multi`, `session_start`,
+`session_start_supervised`, `session_start_unsupervised`, `first_audio`,
+`first_audio_total`, `first_audio_mock_model`, `first_audio_overhead`,
+`barge_in`, `delegate`, `kill_restart`, `restart`, `three_crashes`,
+`concurrency`, `soak` at `--soak-secs 3`) exits 0. Without
+`XENON_AMPHION_TEST_SERVER_BIN` the server-dependent metrics render as
+`PENDING` (no samples) instead of failing.
+
+### Contract fixture
+
+`src-tauri/tests/fixtures/amphion/frontend_contract.json` is the pinned
+upstream v5.1 contract (file sha256
+`53f92ba03c80a2eb273121f01ee0045940c95e520ea894e04bcaca3014ddd952`, inner
+`sha256` `2d66759e17302a24a1e2e49dd340a1fed9862adac5d4de259932c68c8ecd57ab`).
+`contract_required_protocol_builtins_and_pinned_v5_1` loads it via
+`CARGO_MANIFEST_DIR` (and an `include_str!` equality check), failing —
+never skipping — if the fixture is missing or drifted; it asserts
+`duplex_v5_1`, both built-ins present, and a non-empty system prompt.
+
+### Runtime pack build scaffold
+
+`scripts/build-amphion-runtime.sh` pins its defaults in-script:
+`PYTHON_BUILD_STANDALONE_URL` =
+`https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only.tar.gz`
+and `PYTHON_BUILD_STANDALONE_SHA256` =
+`2489be68bae32f9537f3eea1942f975db9dde5d7b75da35e94adca97657e3c90`.
+`.github/workflows/amphion-runtime.yml` carries the same pinned literals
+(no `secrets.PYTHON_BUILD_STANDALONE_*`), `contents: write`, a `macos-15`
+build job (`bash -n`, shellcheck installed via brew when missing
+(best-effort), build+verify, `--quick` stress,
+sha256 + size to `$GITHUB_STEP_SUMMARY`; no requirements.lock freshness
+recompile step — the hashed locks are the pinned guarantee), and an `engine.yml`-style release
+job (`gh release create` / `upload --clobber` with `GH_TOKEN`, tag
+`amphion-rt-rN`, artifact `xenon-amphion-rt-rN-arm64.tar.gz` + `.sha256`).
+`r3` is the first published revision; `amphion-rt` in the manifest pins the
+published `xenon-amphion-rt-r3-arm64.tar.gz` (real sha256 + size + URL; no
+placeholder 64-zeros; no values invented).
+
+### Gates run on this host
+
+- `cargo test`: 4 + 407 passed, 25 ignored, 0 failed.
+- `cargo test --example amphion_mock_server`: 1 passed.
+- `cargo test --example amphion_stress`: 311 passed, 21 ignored.
+- `cargo clippy --all-targets -- -D warnings`: clean.
+- `scripts/stress/check-commands.sh`: OK, 51 invoke commands registered.
+- `node --check` on all `src/**/*.js` + inline scripts in
+  `settings.html` / `onboarding.html` / `index.html`: OK.
+- `bash -n` on both shell scripts: OK. `git diff --check`: OK.
+  `shellcheck` is not installed on this host (CI runs it).
+- `cargo test amphion_live_real_pack_smoke -- --ignored`: **FAILED** as
+  expected off Apple Silicon — `AmphionLive needs an Apple Silicon Mac`,
+  0 passed / 1 failed. Real model output, `mx.default_device`,
+  `mac/run_wav.py`, real `session.ready .output_sample_rate`, and
+  real-pack latency/RSS remain pending Apple Silicon verification with
+  published `amphion-rt` + `amphion-*` + talker packs.
+
+## AmphionLive real-model smoke (GitHub macos-15 VM)
+
+Real `amphion-rt-r3` + `amphion-1.7b` + `amphion-talker-qwen3tts` packs on a
+GitHub `macos-15` VM, Apple Silicon; real model output. Pack `amphion-rt`
+`r3` is the first published revision
+(`xenon-amphion-rt-r3-arm64.tar.gz`, sha256
+`97388c0dca12e2948529629063400503e191e60dbd54b0b42bde4edba9d50e0a`,
+126247663 bytes). CI VM GPU is ~5–40× slower than real Apple Silicon
+(upstream M3 Pro reference: 17.7 ms/frame, RTF 0.34).
+
+| Measurement | Value |
+| --- | --- |
+| run_wav load | 27–47 s |
+| perception | 44.6 ms/frame |
+| thinker | 111.7 ms/frame (p95 318.6) |
+| thinker decode rate | 9.9 tok/s |
+| talker RTF | 13.6 |
+| TTFA | 5388 ms |
+| peak memory | 4.14 GB |
+| Xenon session_start | 61 ms |
+| Xenon first audio | 11.0 s after end of utterance |
+| Xenon reply (time question, session-context block) | "It's 21:51 on Wednesday, December 9th, in UTC." — date/time context works; previous run without it answered "10:30 AM in the United States" |
+| Barge-in | not measurable on the VM — reply finished before the burst; server then closed the socket; unexplained |
+| Delegation via upstream run_wav (no Xenon instructions) | model replied "I can't open Safari…"; Xenon `delegate` path unverified on the real model |
+
+## v0.3.9 full-feature stress
+
+One command: `scripts/stress/all.sh [--quick|--full]` (this host, Mac Pro
+Xeon E5-2697 v2, x86-avx; `--quick` measured 8m31s). It drives every
+user-facing feature through real code paths — fakes only at the
+network/OS boundary (local 127.0.0.1 HTTP servers, an injected fake
+`osascript` binary via `XENON_STRESS_OSASCRIPT`, and the real
+llama-server from pack `b12977-r2`, sha256-verified against
+`pack-manifest.json`). Rows 1/3/6 run in the new process-level harness
+`src-tauri/examples/stress_all.rs`; rows 2/7/8/9/10/11 are `cargo test`
+unit tests (including the mocked `#[ignore]`d ones, run explicitly);
+rows 4/5/12 delegate to `local-stress.sh` / `amphion-stress.sh` /
+`ui-smoke.sh`; row 13 is a headless app launch smoke (`--permissions`)
+under a scratch `HOME`.
+
+Result (--quick): **28 rows, 28 PASS, 0 FAIL, 0 SKIP.**
+
+| Area | Result |
+|---|---|
+| Local pack: single-file install, monotonic 0→100 progress, tray `↓ n%`, remove-only-that-component | PASS |
+| Local pack: resume after mid-file drop (206 Range), cancel keeps `.part` installs nothing, wrong-sha and 404 fail closed, stall cancellable | PASS |
+| Local pack: `tts` tar.bz2 archive install (all required files), `duplex` multi-file incl. nested paths, 3 concurrent installs shared verify cache with no `.tmp`/`.part` leftovers, completion notification captured by injected binary (never fired) | PASS |
+| Signed remote manifest: good/bad signature, rollback serial, disallowed host, malformed JSON, oversized body | PASS (cargo test; oversized-body cap new, below) |
+| Engine supervisor (real pack binary): start + `/health` 200, `kill -9` self-started PID → restart on new PID, 20 rapid start/stop cycles, no orphans | PASS |
+| Local voice (--quick): WER 0.048 · T0 95.2% · T1 tool 93.3% · wake 100.0% · STT p50 1049 ms · Kokoro first-chunk p50 1959 ms · eos→first p50 3599 ms · RSS growth −2.82% · 0 errors/panics | PASS (eos budget FAIL is host-bound, see above) |
+| AmphionLive (--quick) | PASS |
+| Provider hub (fake local API): streaming, streamed tool-call accumulation, 429 and 500 fallback chains, timeout errors fast (~7.0 s with 3× retry backoff), abort mid-stream by dropping the stream | PASS |
+| Cascade on 23 fixed utterances: T0 grammar accuracy 100% (4 utterances — "bring up Mail", "scroll to the top", "type hello world", "wait a moment" — fall through T0 by design and are scored at T1), T1 gate 100% | PASS |
+| MCP: `mcp_mock` stdio + hand-rolled HTTP JSON-RPC (initialize/list/call), crash/restart, 50 parallel calls | PASS (cargo test) |
+| Mail tools: AppleScript escaping (injection payload only ever appears escaped), send gated by confirmation dialog via injected osascript (declined → dialog only, approved → dialog+script) | PASS (cargo test) |
+| Keychain MemBackend singleton: 1000 concurrent reads hit the store once | PASS (cargo test) |
+| Screen recording: `ensure_screen_recording` asks at most once per process (injected probe) | PASS (cargo test) |
+| Updater: DR leaf pin (ok / ad-hoc rejected / other leaf rejected), version compare, checksum vs local fake release (`stress_updater_mock`) | PASS (cargo test + ignored-mocked) |
+| UI: `node --check` all JS + inline scripts; `check-commands.sh` (51 commands) | PASS |
+| App launch smoke: debug binary `--permissions` under scratch HOME, exit 0, no panic | PASS |
+| Unit suite: 425 passed (4 lib + 416 bin + 5 doc), 25 ignored; ignored-mocked subset 4/4 (`stress_updater_mock`, `stress_provider_malformed_and_500`, `stress_provider_fallback_dead_port`, `stress_hub_detect_and_list`) | PASS |
+| `cargo clippy --all-targets -- -D warnings` | clean |
+
+### Bugs found and fixed
+
+- **HTTP 429 broke the provider fallback chain** (`provider.rs`):
+  `send_json` classified only 5xx as `ServerError` (retryable); a 429
+  became a plain error, `is_retryable` returned false, and
+  `FallbackProvider` aborted instead of trying the next profile. Rate
+  limiting is the canonical transient failure. Fix: 429 now maps to
+  `ServerError` like 5xx. Regression: `test_fallback_on_http_429`
+  (real 429 server → chain falls through) + `provider-fallback-429`
+  row in `stress_all.rs`.
+- **Unbounded remote-manifest body** (`pack_remote.rs`): `http_get`
+  buffered the whole response. Fix: streaming `read_capped` at
+  `MAX_BODY_BYTES` (1 MiB); regression `oversized_body_rejected_by_cap`.
+- **Verify-cache write collision** (`pack.rs`): concurrent installs
+  wrote `<cache>.json.tmp` under one fixed name. Fix: `unique_tmp_path`
+  (same helper downloads already use).
+- **`install_archive` extracted twice** (`pack.rs`): a duplicated block
+  re-extracted the archive into a rebuilt work dir. Removed the first
+  extraction; regression coverage via the tts-archive row + pack
+  fault-injection test `install_local_server_faults_and_recovery`.
+
+Harness seams added for testability (production paths unchanged when the
+env vars are unset): `XENON_STRESS_OSASCRIPT` binary override in
+`mail.rs` / `scripts.rs` / `pack.rs::notify`, and
+`screenshot::ensure_screen_recording_with` with an injected
+preflight/request probe.

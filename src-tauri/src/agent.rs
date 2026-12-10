@@ -350,6 +350,12 @@ impl Agent {
         self.abort.load(Ordering::SeqCst)
     }
 
+    /// Shared cancellation flag for nested serialized agents (e.g. AmphionLive
+    /// `delegate`); uses `SeqCst`, matching [`Self::aborted`].
+    pub fn abort_flag(&self) -> Arc<AtomicBool> {
+        self.abort.clone()
+    }
+
     /// The agent's configuration (reflex tier reads `reflex_confidence` etc.).
     pub fn config(&self) -> &XenonConfig {
         &self.config
