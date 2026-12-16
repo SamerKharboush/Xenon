@@ -42,7 +42,10 @@ EXTRA_4B_REV="3bba4cb7d70af540fda3fcaeba8b416eff425247"
 EXTRA_4B="${EXTRA_4B:-${AMPHION_SMOKE_4B:-0}}"
 
 LOG_MD="$WORK_DIR/body.md"
-mkdir -p "$WORK_DIR" "$(dirname "$SUMMARY_MD")"
+# Full diagnostic logs (server, client, probes) are uploaded as the
+# `amphion-smoke-logs` artifact; the markdown report stays trimmed.
+LOGS_DIR="$WORK_DIR/logs"
+mkdir -p "$WORK_DIR" "$LOGS_DIR" "$(dirname "$SUMMARY_MD")"
 : > "$LOG_MD"
 export AMPHION_MODEL_REPO="$MODEL_REPO" AMPHION_MODEL_REV="$MODEL_REV"
 export AMPHION_TALKER_REPO="$TALKER_REPO" AMPHION_TALKER_REV="$TALKER_REV"
@@ -280,7 +283,7 @@ note ""
 note "- peak RSS: ${PEAK_RSS_KB} KB ($PEAK_RSS_BYTES bytes from /usr/bin/time -l)"
 
 # --- server + real client ---------------------------------------------------
-SERVER_LOG="$WORK_DIR/server.log"
+SERVER_LOG="$LOGS_DIR/server.log"
 PORT="$("$PYTHON" -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
 note ""
 note "### python -m amphionlive_mlx.server + real client"
@@ -330,11 +333,10 @@ if [[ -n "$HEALTH_OK" ]]; then
     AMPHION_REAL_SERVER_URL="ws://127.0.0.1:$PORT/ws/amphionlive" \
     AMPHION_REAL_SERVER_WAV="$WAV" \
     "$STRESS" --real-server "ws://127.0.0.1:$PORT/ws/amphionlive" --trace \
-      --max-lead-frames 6 \
-      > "$WORK_DIR/client.out" 2>&1
+      > "$LOGS_DIR/client.out" 2>&1
   CLIENT_STATUS=$?
   note "client exit: $CLIENT_STATUS"
-  sed 's/\(.\{200\}\).*/\1…/' "$WORK_DIR/client.out" | while IFS= read -r line; do
+  sed 's/\(.\{200\}\).*/\1…/' "$LOGS_DIR/client.out" | while IFS= read -r line; do
     printf '  %s\n' "$line" >> "$LOG_MD"
   done
   note '```'
@@ -350,11 +352,11 @@ if [[ -n "$HEALTH_OK" ]]; then
     run_with_timeout 1800 env \
       AMPHION_REAL_SERVER_URL="ws://127.0.0.1:$PORT/ws/amphionlive" \
       "$STRESS" --real-server "ws://127.0.0.1:$PORT/ws/amphionlive" \
-        --delegate-probe --instructions-variant "$VARIANT" --max-lead-frames 6 \
-        > "$WORK_DIR/probe-$VARIANT.out" 2>&1
+        --delegate-probe --instructions-variant "$VARIANT" \
+        > "$LOGS_DIR/probe-$VARIANT.out" 2>&1
     PROBE_STATUS=$?
     note "probe variant=$VARIANT exit: $PROBE_STATUS"
-    sed 's/\(.\{200\}\).*/\1…/' "$WORK_DIR/probe-$VARIANT.out" | while IFS= read -r line; do
+    sed 's/\(.\{200\}\).*/\1…/' "$LOGS_DIR/probe-$VARIANT.out" | while IFS= read -r line; do
       printf '  %s\n' "$line" >> "$LOG_MD"
     done
     note '```'
@@ -391,7 +393,7 @@ if [[ "$EXTRA_4B" == "1" ]]; then
   else
     note "- model_dir: \`$EXTRA_4B_DIR\`"
     EXTRA_PORT="$("$PYTHON" -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
-    EXTRA_LOG="$WORK_DIR/server-4b.log"
+    EXTRA_LOG="$LOGS_DIR/server-4b.log"
     env \
       PYTHONHOME="$RUNTIME_ROOT/python" \
       PYTHONPATH="$RUNTIME_ROOT/site-packages" \
@@ -426,11 +428,11 @@ if [[ "$EXTRA_4B" == "1" ]]; then
       run_with_timeout 900 env \
         AMPHION_REAL_SERVER_URL="ws://127.0.0.1:$EXTRA_PORT/ws/amphionlive" \
         "$STRESS" --real-server "ws://127.0.0.1:$EXTRA_PORT/ws/amphionlive" \
-          --delegate-probe --instructions-variant xenon --max-lead-frames 6 \
-          > "$WORK_DIR/probe-4b.out" 2>&1
+          --delegate-probe --instructions-variant xenon \
+          > "$LOGS_DIR/probe-4b.out" 2>&1
       EXTRA_PROBE_STATUS=$?
       note "probe 4B xenon exit: $EXTRA_PROBE_STATUS"
-      sed 's/\(.\{200\}\).*/\1…/' "$WORK_DIR/probe-4b.out" | while IFS= read -r line; do
+      sed 's/\(.\{200\}\).*/\1…/' "$LOGS_DIR/probe-4b.out" | while IFS= read -r line; do
         printf '  %s\n' "$line" >> "$LOG_MD"
       done
       note '```'
@@ -457,6 +459,14 @@ note "- mx.default_device: \`$MX_DEVICE\`"
 
 # --- final report -----------------------------------------------------------
 flush
+
+# Full logs (server stdout, client output, probe rows) for the
+# `amphion-smoke-logs` artifact — see .github/workflows/amphion-runtime.yml.
+for extra_log in "$WORK_DIR"/runwav.out "$WORK_DIR"/runwav-delegation.out \
+  "$WORK_DIR"/runwav.json "$WORK_DIR"/runwav-delegation.json; do
+  [[ -f "$extra_log" ]] && cp "$extra_log" "$LOGS_DIR"/
+done
+echo "smoke logs: $LOGS_DIR"
 
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   cat "$SUMMARY_MD" >> "$GITHUB_STEP_SUMMARY"

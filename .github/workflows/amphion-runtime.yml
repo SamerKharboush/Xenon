@@ -181,6 +181,14 @@ jobs:
           name: amphion-smoke
           path: dist/amphion-smoke.md
           if-no-files-found: warn
+      # Raw server + client/probe logs for root-cause work; the markdown
+      # summary stays trimmed.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: amphion-smoke-logs
+          path: "${{ runner.temp }}/amphion-real-smoke/logs"
+          if-no-files-found: warn
 
   release:
     # Release job only on tag pushes (`amphion-rt-*`), never branch builds.

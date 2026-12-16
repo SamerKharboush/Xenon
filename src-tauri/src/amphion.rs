@@ -989,12 +989,22 @@ pub fn send_tool_response(response: String) -> Value {
 
 // -------------------------------------------------------------- lag tracking
 
-/// Default: fall back only after the server is more than 2 s behind for 10 s.
-pub const MAX_LAG_MS_DEFAULT: u64 = 2_000;
+/// Default: fall back only after the server is more than 3 s behind for 10 s.
+/// 3 s = 25-frame stats interval * 80 ms + 1 s guard, so the 2 s reporting
+/// granularity itself can never trip the guard.
+pub const MAX_LAG_MS_DEFAULT: u64 = 3_000;
 pub const MAX_LAG_SUSTAIN_MS: u64 = 10_000;
+/// Upstream emits `stats` every 25 frames; apparent lag right before a stats
+/// event is true lag + one interval, never more.
+pub const MAX_LAG_MS_FLOOR: u64 = 25 * 80 + 1_000;
 /// Internal sentinel: `run_once_ws` returns this to request the existing
 /// per-session pipeline fallback (never a restart).
 pub const LAG_FALLBACK_MARKER: &str = "amphion-lag-fallback";
+
+/// Effective threshold: never below the stats-interval floor.
+pub fn effective_max_lag_ms(max_lag_ms: u64) -> u64 {
+    max_lag_ms.max(MAX_LAG_MS_FLOOR)
+}
 
 /// Env override for tests/hosts that want a different threshold.
 pub fn max_lag_ms_from_env() -> u64 {
@@ -1002,6 +1012,7 @@ pub fn max_lag_ms_from_env() -> u64 {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
+        .map(effective_max_lag_ms)
         .unwrap_or(MAX_LAG_MS_DEFAULT)
 }
 
@@ -1019,7 +1030,7 @@ pub struct LagTracker {
 impl LagTracker {
     pub fn new(max_lag_ms: u64) -> Self {
         Self {
-            max_lag_ms,
+            max_lag_ms: effective_max_lag_ms(max_lag_ms),
             sent_frames: 0,
             server_frame: None,
             over_since: None,
@@ -1184,6 +1195,10 @@ pub async fn run_once_ws(
     let sent_frames = Arc::new(AtomicU64::new(0));
     let mut lag = LagTracker::new(max_lag_ms_from_env());
     let mut lag_notice_sent = false;
+    // Wall-clock anchor at session.ready: lag is measured against real time,
+    // not just frames sent, because a backed-up socket blocks sends and
+    // would otherwise hide the backlog.
+    let mut lag_anchor: Option<(std::time::Instant, u64)> = None;
     let mut lag_interval = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
     lag_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut output_sample_rate: Option<u32> = None;
@@ -1245,6 +1260,7 @@ pub async fn run_once_ws(
                                 };
                                 lag.note_event(&raw);
                                 if raw.get("type").and_then(Value::as_str) == Some("session.ready") {
+                                    lag_anchor.get_or_insert((std::time::Instant::now(), sent_frames.load(Ordering::SeqCst)));
                                     let input_rate = raw.get("input_sample_rate").and_then(Value::as_u64).unwrap_or(0);
                                     if input_rate != INPUT_SAMPLE_RATE_HZ as u64 {
                                         bail!("session.ready input_sample_rate {input_rate}, expected {INPUT_SAMPLE_RATE_HZ}");
@@ -1337,7 +1353,11 @@ pub async fn run_once_ws(
                     }
                     _ = lag_interval.tick() => {
                         if !lag_notice_sent {
-                            lag.set_sent_frames(sent_frames.load(Ordering::SeqCst));
+                            let sent = sent_frames.load(Ordering::SeqCst);
+                            let expected = lag_anchor.map_or(sent, |(at, base)| {
+                                base + at.elapsed().as_millis() as u64 / FRAME_MS as u64
+                            });
+                            lag.set_sent_frames(sent.max(expected));
                             if let Some(seconds) = lag.update(std::time::Instant::now()) {
                                 lag_notice_sent = true;
                                 emit_notice(
@@ -2328,6 +2348,56 @@ mod tests {
         assert_eq!(tracker.lag_ms(), 7_920);
         assert!(tracker.update(t0 + Duration::from_secs(20)).is_none());
         assert_eq!(tracker.update(t0 + Duration::from_secs(30)), Some(7));
+    }
+
+    #[test]
+    fn lag_tracker_real_time_stats_interval_never_falls_back() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        // A deliberately low configured threshold is still floored to the
+        // 25-frame stats interval (25 * 80 ms + 1 s = 3 s).
+        let mut tracker = LagTracker::new(2_000);
+        for sent in 1..=750u64 {
+            tracker.set_sent_frames(sent);
+            let now = t0 + Duration::from_millis(sent * 80);
+            if sent % 25 == 0 {
+                tracker.note_event(&json!({"type":"stats","frame":sent}));
+            }
+            assert!(
+                tracker.update(now).is_none(),
+                "false fallback at sent={sent} frame={sent}"
+            );
+        }
+        assert_eq!(tracker.lag_ms(), 0);
+    }
+
+    #[test]
+    fn lag_tracker_two_x_slow_server_falls_back_after_sustain() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let mut tracker = LagTracker::new(2_000);
+        let mut reported = 0u64;
+        for sent in 1..=400u64 {
+            tracker.set_sent_frames(sent);
+            let now = t0 + Duration::from_millis(sent * 80);
+            // Server processes one frame every 160 ms, reports every 25.
+            let processed = sent / 2;
+            let report_at = processed / 25 * 25;
+            if report_at > reported {
+                reported = report_at;
+                tracker.note_event(&json!({"type":"stats","frame":reported}));
+            }
+            if let Some(seconds) = tracker.update(now) {
+                let after_secs = now.duration_since(t0).as_secs();
+                assert!(
+                    (14..=18).contains(&after_secs),
+                    "fell back at the wrong time: {after_secs}s"
+                );
+                assert!(seconds > 0, "lag seconds must be whole and positive");
+                return;
+            }
+        }
+        panic!("2x slow server never triggered the lag fallback");
     }
 
     #[test]

@@ -652,8 +652,8 @@ Mock `lag_fallback` rows prove both arms: fast control ends `SessionEnd` in
 
 | row | result | elapsed ms |
 | --- | --- | ---: |
-| `lag_no_fallback` | SessionEnd | 309 |
-| `lag_fallback` | PipelineFallback | 10436 |
+| `lag_no_fallback` | SessionEnd | 310 |
+| `lag_fallback` | PipelineFallback | 10441 |
 
 Real-server client pacing flags: `--max-lead-frames 6` (default; `0` = old
 pure real-time behavior) under env `AMPHION_REAL_MAX_LEAD_FRAMES`, and

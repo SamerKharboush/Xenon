@@ -241,11 +241,33 @@ impl InstructionsVariant {
     }
 }
 
+const MAX_LEAD_FRAMES_DEFAULT: u64 = 40;
+/// Upstream only answers with `stats` every 25 frames, so a lead budget in
+/// `1..=MAX_PACING_LEAD_FRAMES` can wait forever on a silent server.
+const MAX_PACING_LEAD_FRAMES: u64 = 25;
+
 fn max_lead_frames() -> u64 {
-    std::env::var("AMPHION_REAL_MAX_LEAD_FRAMES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(6)
+    let raw = std::env::var("AMPHION_REAL_MAX_LEAD_FRAMES").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return MAX_LEAD_FRAMES_DEFAULT;
+    }
+    let value = match raw.trim().parse::<u64>() {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("warning: AMPHION_REAL_MAX_LEAD_FRAMES={raw} not numeric; using {MAX_LEAD_FRAMES_DEFAULT}");
+            return MAX_LEAD_FRAMES_DEFAULT;
+        }
+    };
+    if value == 0 {
+        return 0; // old pure real-time behaviour
+    }
+    if value <= MAX_PACING_LEAD_FRAMES {
+        eprintln!(
+            "warning: --max-lead-frames {value} <= stats interval; using {MAX_LEAD_FRAMES_DEFAULT}"
+        );
+        return MAX_LEAD_FRAMES_DEFAULT;
+    }
+    value
 }
 
 fn table_cell(text: &str) -> String {
@@ -1717,14 +1739,45 @@ impl FramePacer {
     }
 }
 
-/// Real-time pacer that refuses to get more than `max_lead` frames ahead of
+/// Silence with no reply produces no JSON events; upstream only emits
+/// `stats` every 25 frames. Waiting for that update would deadlock, so a
+/// stale server frame forces the frame to be sent anyway.
+const PACING_STALE_MS: u64 = 2_000;
+
+/// Pure pacing decision: send this 80 ms frame or skip it.
+///
+/// `server_frame` is the server's own frame counter (`stats` preferred, reply
+/// events only fill in). `last_update_age_ms` is the age of the newest frame
+/// signal. `lead == 0` restores the old pure real-time behaviour.
+fn should_send_frame(
+    sent: u64,
+    server_frame: Option<u64>,
+    last_update_age_ms: u64,
+    lead: u64,
+) -> bool {
+    if lead == 0 {
+        return true;
+    }
+    let stale = last_update_age_ms >= PACING_STALE_MS;
+    match server_frame {
+        Some(frame) => sent.saturating_sub(frame) < lead || stale,
+        // No usable server frame yet: never wait forever on silence.
+        None => stale,
+    }
+}
+
+/// Real-time pacer that refuses to get more than `lead` frames ahead of
 /// the server's own numeric `frame`. `--max-lead-frames 0` restores the old
 /// pure real-time behaviour. Lag samples feed the report table.
 struct RealClock {
     interval: tokio::time::Interval,
-    max_lead: u64,
+    lead: u64,
     sent: u64,
-    server_frame: Option<u64>,
+    /// From `{"type":"stats","frame":N}` — processed input frames.
+    stats_frame: Option<u64>,
+    /// Max numeric `frame` seen on reply/event JSON (thinker frame index).
+    event_frame: Option<u64>,
+    last_update: Instant,
     lag_samples: Vec<u64>,
 }
 
@@ -1737,9 +1790,11 @@ impl RealClock {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             interval,
-            max_lead: max_lead_frames(),
+            lead: max_lead_frames(),
             sent: 0,
-            server_frame: None,
+            stats_frame: None,
+            event_frame: None,
+            last_update: started,
             lag_samples: Vec::new(),
         }
     }
@@ -1751,15 +1806,32 @@ impl RealClock {
     }
 
     fn note_value(&mut self, value: &Value) {
-        let Some(frame) = value.get("frame").and_then(Value::as_u64) else {
-            return;
-        };
-        self.server_frame = Some(self.server_frame.map_or(frame, |prev| prev.max(frame)));
+        let is_stats = value.get("type").and_then(Value::as_str) == Some("stats");
+        let frame = value.get("frame").and_then(Value::as_u64);
+        let Some(frame) = frame else { return };
+        if is_stats {
+            self.stats_frame = Some(self.stats_frame.map_or(frame, |prev| prev.max(frame)));
+        } else {
+            self.event_frame = Some(self.event_frame.map_or(frame, |prev| prev.max(frame)));
+        }
+        self.last_update = Instant::now();
         self.lag_samples.push(self.lag_ms());
     }
 
+    /// Frame source: `stats` frames are processed input frames and win over
+    /// reply-event `frame` values; an event frame is only used when no stats
+    /// frame has arrived yet (or when it is larger).
+    fn server_frame(&self) -> Option<u64> {
+        match (self.stats_frame, self.event_frame) {
+            (Some(stats), Some(event)) => Some(stats.max(event)),
+            (Some(stats), None) => Some(stats),
+            (None, Some(event)) => Some(event),
+            (None, None) => None,
+        }
+    }
+
     fn lag_ms(&self) -> u64 {
-        self.server_frame
+        self.server_frame()
             .map(|frame| {
                 self.sent
                     .saturating_sub(frame)
@@ -1768,17 +1840,34 @@ impl RealClock {
             .unwrap_or(0)
     }
 
+    fn last_update_age_ms(&self) -> u64 {
+        self.last_update.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Skip only while the client is inside the lead budget *and* the server
+    /// frame is fresh; a stale frame forces a send (no-deadlock rule).
     fn can_send(&self) -> bool {
-        self.max_lead == 0
-            || self
-                .server_frame
-                .map_or(true, |frame| self.sent.saturating_sub(frame) < self.max_lead)
+        should_send_frame(
+            self.sent,
+            self.server_frame(),
+            self.last_update_age_ms(),
+            self.lead,
+        )
     }
 
     /// Await one 80 ms tick; `false` means skip this tick (client is ahead).
     async fn tick(&mut self) -> bool {
         self.interval.tick().await;
-        self.can_send()
+        let lead_ok = self.lead == 0
+            || self
+                .server_frame()
+                .is_some_and(|frame| self.sent.saturating_sub(frame) < self.lead);
+        let send = self.can_send();
+        if send && !lead_ok {
+            println!("pacing: stale server frame, sending");
+            flush_stdout();
+        }
+        send
     }
 
     fn note_sent(&mut self) {
@@ -2191,6 +2280,12 @@ async fn real_session_once(
                     && clock.can_send()
                 {
                     loud_began = Some(Instant::now());
+                    println!(
+                        "barge_in_burst: start sent_frame={} last_server_frame={}",
+                        clock.sent + 1,
+                        clock.server_frame().map_or("-".to_string(), |f| f.to_string()),
+                    );
+                    flush_stdout();
                 }
                 let loud = loud_began.is_some() && loud_sent < LOUD_FRAMES;
                 if loud && loud_first_frame.is_none() {
@@ -2430,7 +2525,7 @@ async fn measure_lag_fallback(metrics: &mut Metrics) -> Result<()> {
     let result: Result<()> = async {
         for (row, slow_ms, want_session_end, timeout_s) in [
             ("lag_no_fallback", 0u64, true, 15u64),
-            ("lag_fallback", 300, false, 45),
+            ("lag_fallback", 700, false, 45),
         ] {
             std::env::set_var("AMPHION_MOCK_SLOW_MS", slow_ms.to_string());
             let app_dir = make_app_dir("lag-fallback")?;
@@ -2496,146 +2591,295 @@ async fn measure_lag_fallback(metrics: &mut Metrics) -> Result<()> {
     result
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct ProbeRow {
     text: &'static str,
     expect_delegate: bool,
     got_delegate: bool,
     timed_out: bool,
+    saw_session_ready: bool,
+    events: u64,
     ms: u64,
     server_frame: Option<u64>,
+    error: String,
+}
+
+impl ProbeRow {
+    fn empty(text: &'static str, expect_delegate: bool) -> Self {
+        Self { text, expect_delegate, ..Self::default() }
+    }
+}
+
+fn probe_note_error(row: &mut ProbeRow, message: String) {
+    if row.error.is_empty() {
+        row.error = message;
+    } else {
+        row.error.push_str("; ");
+        row.error.push_str(&message);
+    }
 }
 
 fn probe_got(row: &ProbeRow) -> &'static str {
-    if row.timed_out { "timeout" } else if row.got_delegate { "delegate" } else { "direct" }
+    if row.timed_out {
+        "timeout"
+    } else if !row.error.is_empty() {
+        "error"
+    } else if row.got_delegate {
+        "delegate"
+    } else {
+        "direct"
+    }
 }
 
 /// One utterance in its own session: turn state must not leak between
 /// probe rows. The server advances only on binary frames, so silence is
 /// paced through `RealClock` with the same `--max-lead-frames` cap.
+///
+/// Strictly sequential: after the decision the client always sends
+/// `session.end` and waits (bounded, paced) for the server to end the socket
+/// before returning. One row's error only marks that row; it never aborts
+/// the probe.
 async fn probe_utterance(
     url: &str,
     text: &'static str,
     expect_delegate: bool,
     instructions: &str,
     deadline_s: u64,
-) -> Result<ProbeRow> {
+) -> ProbeRow {
     use futures_util::{SinkExt, StreamExt};
     let began = Instant::now();
     let deadline = began + Duration::from_secs(deadline_s);
     let deadline_tokio = tokio::time::Instant::from_std(deadline);
-    let (ws, _) = tokio::time::timeout_at(deadline_tokio, tokio_tungstenite::connect_async(url))
-        .await
-        .map_err(|_| anyhow!("probe connect timeout after {deadline_s}s"))?
-        .map_err(|e| anyhow!(e).context(format!("probe connect {url}")))?;
-    let (mut out, mut input) = ws.split();
-    out.send(tokio_tungstenite::tungstenite::Message::Text(
-        session_start_message(instructions, Vec::new()).to_string(),
-    ))
-    .await?;
+    let mut row = ProbeRow::empty(text, expect_delegate);
 
-    let mut ready = false;
+    let ws = match tokio::time::timeout_at(deadline_tokio, tokio_tungstenite::connect_async(url))
+        .await
+    {
+        Err(_) => {
+            probe_note_error(&mut row, format!("connect timeout after {deadline_s}s"));
+            return row;
+        }
+        Ok(Err(e)) => {
+            probe_note_error(&mut row, format!("connect: {e}"));
+            return row;
+        }
+        Ok(Ok(pair)) => pair.0,
+    };
+    let (mut out, mut input) = ws.split();
+
+    if out
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            session_start_message(instructions, Vec::new()).to_string(),
+        ))
+        .await
+        .is_err()
+    {
+        probe_note_error(&mut row, "send session.start".to_string());
+        let _ = out.close().await;
+        return row;
+    }
+
+    let mut clock = RealClock::new(Instant::now());
+    let silence_pcm = f32_to_pcm16(&vec![0.0f32; FRAME_SAMPLES]);
+    let mut got_delegate = false;
+    let mut answered = false;
+
+    // Step 1: session.ready, paced by silence so the frame-driven server runs.
     while let Some(message) = tokio::time::timeout_at(deadline_tokio, input.next())
         .await
-        .map_err(|_| anyhow!("probe session.ready timeout after {deadline_s}s"))?
+        .ok()
+        .flatten()
     {
-        match message? {
+        let message = match message {
+            Ok(message) => message,
+            Err(e) => {
+                probe_note_error(&mut row, format!("receive session.ready: {e}"));
+                break;
+            }
+        };
+        match message {
             tokio_tungstenite::tungstenite::Message::Text(text) => {
+                row.events += 1;
+                clock.note_event(&text);
                 if let Some(error) = real_server_error(&text) {
-                    return Err(anyhow!("AmphionLive error: {error}"));
+                    probe_note_error(&mut row, format!("server error before ready: {error}"));
+                    break;
                 }
                 if let Ok(value) = serde_json::from_str::<Value>(&text) {
                     if value.get("type").and_then(Value::as_str) == Some("session.ready") {
-                        ready = true;
+                        row.saw_session_ready = true;
                         break;
                     }
                 }
             }
             tokio_tungstenite::tungstenite::Message::Close(_) => {
-                return Err(anyhow!("probe websocket closed before session.ready"));
+                probe_note_error(&mut row, "closed before session.ready".to_string());
+                break;
             }
             _ => {}
         }
     }
-    check(ready, "probe session.ready")?;
+    if !row.saw_session_ready && row.error.is_empty() {
+        row.error = "session.ready timeout".to_string();
+    }
+    row.server_frame = clock.server_frame();
 
-    out.send(tokio_tungstenite::tungstenite::Message::Text(
-        input_text_message("user", text).to_string(),
-    ))
-    .await?;
-    let mut clock = RealClock::new(Instant::now());
-    let silence_pcm = f32_to_pcm16(&vec![0.0f32; FRAME_SAMPLES]);
-    let mut got_delegate = false;
-    let mut answered = false;
-    while !got_delegate && Instant::now() < deadline {
+    if row.saw_session_ready {
+        if out
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                input_text_message("user", text).to_string(),
+            ))
+            .await
+            .is_err()
+        {
+            probe_note_error(&mut row, "send input.text".to_string());
+        } else {
+            // Step 2: wait for `delegate` or a completed non-yield reply; keep
+            // sending paced silence the whole time.
+            let mut stop = false;
+            while !got_delegate && !stop && Instant::now() < deadline {
+                tokio::select! {
+                    biased;
+                    allowed = clock.tick() => {
+                        if allowed {
+                            if out.send(tokio_tungstenite::tungstenite::Message::Binary(silence_pcm.clone())).await.is_err() {
+                                probe_note_error(&mut row, "send silence".to_string());
+                                stop = true;
+                            }
+                            clock.note_sent();
+                        }
+                    }
+                    msg = tokio::time::timeout_at(deadline_tokio, input.next()) => {
+                        let acquire = match msg {
+                            Err(_) => {
+                                row.timed_out = true;
+                                stop = true;
+                                continue;
+                            }
+                            Ok(None) => {
+                                probe_note_error(&mut row, "socket ended before decision".to_string());
+                                stop = true;
+                                continue;
+                            }
+                            Ok(Some(Err(e))) => {
+                                probe_note_error(&mut row, format!("receive: {e}"));
+                                stop = true;
+                                continue;
+                            }
+                            Ok(Some(Ok(message))) => message,
+                        };
+                        match acquire {
+                            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                                row.events += 1;
+                                clock.note_event(&text);
+                                if let Some(error) = real_server_error(&text) {
+                                    probe_note_error(&mut row, format!("server error: {error}"));
+                                    stop = true;
+                                    continue;
+                                }
+                                let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+                                match parse_event(value) {
+                                    Some(AmphionEvent::ToolCall { name, .. }) if name == "delegate" => {
+                                        got_delegate = true;
+                                        if !answered {
+                                            answered = true;
+                                            if out.send(tokio_tungstenite::tungstenite::Message::Text(
+                                                send_tool_text(&result_done_event("probe delegate complete")),
+                                            ))
+                                            .await
+                                            .is_err()
+                                            {
+                                                probe_note_error(&mut row, "send tool response".to_string());
+                                            }
+                                        }
+                                    }
+                                    Some(AmphionEvent::ReplyDone { reason, .. }) if reason != "yield" => stop = true,
+                                    _ => {}
+                                }
+                            }
+                            tokio_tungstenite::tungstenite::Message::Close(_) => {
+                                probe_note_error(&mut row, "closed before decision".to_string());
+                                stop = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    row.got_delegate = got_delegate;
+    if !got_delegate && row.timed_out && row.error.is_empty() {
+        row.error = format!("decision timeout after {deadline_s}s");
+    }
+    row.server_frame = clock.server_frame();
+
+    // Step 3: politely end the session, then wait (bounded) for the server to
+    // end the socket before the next connection is opened.
+    if row.saw_session_ready
+        && out
+            .send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string()))
+            .await
+            .is_err()
+    {
+        probe_note_error(&mut row, "send session.end".to_string());
+    }
+    let close_deadline = Instant::now() + Duration::from_secs(20);
+    let mut closed = false;
+    while !closed && Instant::now() < close_deadline {
         tokio::select! {
             biased;
             allowed = clock.tick() => {
                 if allowed {
                     if out.send(tokio_tungstenite::tungstenite::Message::Binary(silence_pcm.clone())).await.is_err() {
-                        return Err(anyhow!("probe send silence"));
+                        probe_note_error(&mut row, "send silence during close wait".to_string());
+                        closed = true;
                     }
                     clock.note_sent();
                 }
             }
-            msg = tokio::time::timeout_at(deadline_tokio, input.next()) => {
-                let message = match msg {
-                    Ok(Some(message)) => message?,
-                    Ok(None) | Err(_) => break,
-                };
-                match message {
-                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+            msg = input.next() => {
+                match msg {
+                    None => closed = true,
+                    Some(Err(e)) => {
+                        probe_note_error(&mut row, format!("receive during close wait: {e}"));
+                        closed = true;
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => closed = true,
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                        row.events += 1;
                         clock.note_event(&text);
                         if let Some(error) = real_server_error(&text) {
-                            return Err(anyhow!("AmphionLive error: {error}"));
-                        }
-                        let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
-                        match parse_event(value) {
-                            Some(AmphionEvent::ToolCall { name, .. }) if name == "delegate" => {
-                                got_delegate = true;
-                                if !answered {
-                                    answered = true;
-                                    out.send(tokio_tungstenite::tungstenite::Message::Text(
-                                        send_tool_text(&result_done_event("probe delegate complete")),
-                                    ))
-                                    .await?;
-                                }
-                            }
-                            Some(AmphionEvent::ReplyDone { reason, .. }) if reason != "yield" => break,
-                            _ => {}
+                            probe_note_error(&mut row, format!("server error during close: {error}"));
+                            closed = true;
                         }
                     }
-                    tokio_tungstenite::tungstenite::Message::Close(_) => {
-                        return Err(anyhow!("probe websocket closed before decision"));
-                    }
-                    _ => {}
+                    Some(Ok(_)) => {}
                 }
             }
         }
     }
-    let timed_out = !got_delegate && Instant::now() >= deadline;
-    let _ = out.send(tokio_tungstenite::tungstenite::Message::Text(session_end_message().to_string())).await;
-    let _ = out.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
-    Ok(ProbeRow {
-        text,
-        expect_delegate,
-        got_delegate,
-        timed_out,
-        ms: elapsed_ms(began),
-        server_frame: clock.server_frame,
-    })
+    row.server_frame = clock.server_frame();
+    row.ms = elapsed_ms(began);
+    let _ = out.close().await;
+    row
 }
 
 /// `--delegate-probe`: nine fixed utterances, no TTS or provider in this
-/// harness. Accuracy is reported only; protocol errors are the only failure.
-/// One line per finished utterance so a timed-out run still leaves its rows.
+/// harness. One line per finished utterance so a timed-out run still leaves its
+/// rows; a row error is recorded and the probe continues.
 fn print_probe_progress(row: Option<&ProbeRow>) {
     if let Some(row) = row {
         println!(
-            "probe_row expected={} got={} ms={} text={}",
+            "probe_row expected={} got={} ready={} events={} frame={} ms={} error={} text={}",
             if row.expect_delegate { "delegate" } else { "direct" },
             probe_got(row),
+            row.saw_session_ready,
+            row.events,
+            row.server_frame.map_or("-".to_string(), |frame| frame.to_string()),
             row.ms,
+            table_cell(&row.error),
             table_cell(row.text),
         );
         flush_stdout();
@@ -2643,34 +2887,39 @@ fn print_probe_progress(row: Option<&ProbeRow>) {
 }
 
 async fn run_delegate_probe(url: &str, variant: InstructionsVariant) -> Result<()> {
-    let deadline_s = real_deadline_secs("AMPHION_REAL_TIMEOUT_DELEGATE_SECS", 180);
+    let deadline_s = real_deadline_secs("AMPHION_REAL_TIMEOUT_DELEGATE_SECS", 120);
     let instructions = variant.instructions();
     println!("delegate_probe variant={} max_lead_frames={}", variant.as_str(), max_lead_frames());
     let mut rows = Vec::with_capacity(9);
     for &text in PROBE_SHOULD_DELEGATE {
-        rows.push(probe_utterance(url, text, true, &instructions, deadline_s).await?);
-        print_probe_progress(rows.last());
+        let row = probe_utterance(url, text, true, &instructions, deadline_s).await;
+        print_probe_progress(Some(&row));
+        rows.push(row);
     }
     for &text in PROBE_SHOULD_NOT {
-        rows.push(probe_utterance(url, text, false, &instructions, deadline_s).await?);
-        print_probe_progress(rows.last());
+        let row = probe_utterance(url, text, false, &instructions, deadline_s).await;
+        print_probe_progress(Some(&row));
+        rows.push(row);
     }
-    println!("| utterance | expected | got | ms | server_frame |");
-    println!("| --- | --- | --- | --- | --- |");
+    println!("| utterance | expected | got | ms | events | server_frame | error |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
     for row in &rows {
         println!(
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} |",
             table_cell(row.text),
             if row.expect_delegate { "delegate" } else { "direct" },
             probe_got(row),
             row.ms,
+            row.events,
             row.server_frame.map_or("-".to_string(), |frame| frame.to_string()),
+            table_cell(&row.error),
         );
     }
     let tp = rows.iter().filter(|r| r.expect_delegate && r.got_delegate).count() as f64;
     let fp = rows.iter().filter(|r| !r.expect_delegate && r.got_delegate).count() as f64;
     let fn_count = rows.iter().filter(|r| r.expect_delegate && !r.got_delegate).count() as f64;
     let tn = rows.iter().filter(|r| !r.expect_delegate && !r.got_delegate).count() as f64;
+    let errors = rows.iter().filter(|r| !r.error.is_empty()).count();
     let precision = if tp + fp == 0.0 { 1.0 } else { tp / (tp + fp) };
     let recall = if tp + fn_count == 0.0 { 1.0 } else { tp / (tp + fn_count) };
     let accuracy = (tp + tn) / rows.len() as f64;
@@ -2680,7 +2929,7 @@ async fn run_delegate_probe(url: &str, variant: InstructionsVariant) -> Result<(
     println!("| recall | {recall:.3} |");
     println!("| accuracy | {accuracy:.3} |");
     println!(
-        "delegate_probe tp={} fp={} fn={} tn={} precision={precision:.3} recall={recall:.3} accuracy={accuracy:.3}",
+        "delegate_probe tp={} fp={} fn={} tn={} precision={precision:.3} recall={recall:.3} accuracy={accuracy:.3} row_errors={errors}",
         tp as usize, fp as usize, fn_count as usize, tn as usize
     );
     flush_stdout();
@@ -2772,6 +3021,62 @@ async fn scenario_soak_realtime(secs: u64, metrics: &mut Metrics, iterations: us
 #[cfg(test)]
 mod real_pacer_tests {
     use super::*;
+
+    #[test]
+    fn should_send_lead_zero_always_sends() {
+        assert!(should_send_frame(1_000, Some(1), 9_999, 0));
+    }
+
+    #[test]
+    fn should_send_inside_lead_budget() {
+        assert!(should_send_frame(45, Some(10), 100, 40));
+        assert!(!should_send_frame(50, Some(10), 100, 40));
+    }
+
+    #[test]
+    fn should_send_no_server_frame_waits_for_fresh_then_sends_when_stale() {
+        assert!(!should_send_frame(5, None, 1_999, 40));
+        assert!(should_send_frame(5, None, 2_000, 40));
+    }
+
+    /// The deadlock: server answers only every 25 frames (2 s), so a lead of 25
+    /// or less must never block sending forever on a silent uplink.
+    #[test]
+    fn should_send_stale_server_frame_never_deadlocks() {
+        // Stuck at the top of the lead budget with no new stats for 12 s.
+        assert!(should_send_frame(45, Some(5), 12_000, 40));
+        // Even a tiny lead budget sends once the frame info goes stale.
+        assert!(should_send_frame(6, Some(0), 2_000, 6));
+    }
+
+    #[test]
+    fn should_send_skips_when_lead_full_and_server_frame_fresh() {
+        // Client is exactly `lead` frames ahead and stats just arrived: wait.
+        assert!(!should_send_frame(40, Some(0), 0, 40));
+        assert!(!should_send_frame(41, Some(1), 0, 40));
+        // One frame of headroom opened: send.
+        assert!(should_send_frame(40, Some(1), 0, 40));
+    }
+
+    #[tokio::test]
+    async fn should_send_prefers_stats_over_event_frame() {
+        let mut clock = RealClock {
+            interval: FramePacer::new(Instant::now()).interval,
+            lead: 40,
+            sent: 0,
+            stats_frame: None,
+            event_frame: None,
+            last_update: Instant::now(),
+            lag_samples: Vec::new(),
+        };
+        clock.note_value(&serde_json::json!({"type":"stats","frame":30}));
+        clock.note_value(&serde_json::json!({"type":"reply.text","frame":9}));
+        assert_eq!(clock.server_frame(), Some(30));
+        // An event frame larger than the stats frame still counts.
+        clock.note_value(&serde_json::json!({"type":"reply.text","frame":44}));
+        assert_eq!(clock.server_frame(), Some(44));
+        assert_eq!(clock.lag_ms(), 0);
+    }
 
     /// Frame count over a short real-time window ≈ elapsed / 80 ms
     /// (first tick immediate, then every 80 ms).
