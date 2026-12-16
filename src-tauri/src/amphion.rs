@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -814,10 +814,44 @@ pub fn output_patch_to_sink_samples(
     crate::audio_dsp::resample_linear(&samples, output_sample_rate, sink_rate)
 }
 
+/// Xenon's delegation block. Upstream `system_text()` returns early when
+/// `instructions` is non-empty, skipping its own `delegation` prompt, so the
+/// delegation rule must live in `session.start.instructions` itself.
+pub const DELEGATION_BLOCK: &str = "\
+You are Xenon's voice. A background agent on the user's Mac does the real work; you speak for it.\n\
+You MUST call the `delegate` tool for any computer action or lookup: open/close apps, click/type, files, settings, web search, current or live information (weather, news, prices), multi-step or complex reasoning, and code. Pass one clear, self-contained task stating the wanted outcome.\n\
+Answer directly only small talk, simple facts you are sure of, and the date/time from the context block.\n\
+You control the computer only through `delegate`, never by yourself. Never claim you cannot do something the agent could do - delegate it instead.\n\
+While the agent works, say a very short acknowledgement. When a <tool_response> arrives, summarise the result briefly.";
+
+/// Build session instructions: delegation block first, the user's prompt
+/// intact in the middle, session context last. Pure on an injected clock,
+/// timezone and locale; the live clock is resolved by
+/// [`session_instructions_live`].
+pub fn session_instructions(
+    system_prompt: &str,
+    now: chrono::DateTime<chrono::Local>,
+    tz_name: &str,
+    locale: &str,
+) -> String {
+    let base = system_prompt.trim();
+    let context = session_context_block(now, tz_name, locale);
+    match base.is_empty() {
+        true => format!("{DELEGATION_BLOCK}\n\n{context}"),
+        false => format!("{DELEGATION_BLOCK}\n\n{base}\n\n{context}"),
+    }
+}
+
+/// Live-clock wrapper for [`session_instructions`].
+pub fn session_instructions_live(system_prompt: &str) -> String {
+    let now = chrono::Local::now();
+    session_instructions(system_prompt, now, &local_timezone_name(&now), &user_locale())
+}
+
 /// Short ground-truth block appended to the session instructions so the model
 /// never has to guess the current date/time. Pure formatting on an injected
 /// clock + timezone name + locale (unit-tested); see
-/// [`instructions_with_session_context`] for the live-clock wiring.
+/// [`instructions_with_session_context`] for the legacy live-clock wiring.
 pub fn session_context_block(now: chrono::DateTime<chrono::Local>, tz_name: &str, locale: &str) -> String {
     format!(
         "Current context (provided by Xenon at session start; treat as ground truth for the current date and time):\n\
@@ -953,6 +987,82 @@ pub fn send_tool_response(response: String) -> Value {
     input_text_message("tool", &response)
 }
 
+// -------------------------------------------------------------- lag tracking
+
+/// Default: fall back only after the server is more than 2 s behind for 10 s.
+pub const MAX_LAG_MS_DEFAULT: u64 = 2_000;
+pub const MAX_LAG_SUSTAIN_MS: u64 = 10_000;
+/// Internal sentinel: `run_once_ws` returns this to request the existing
+/// per-session pipeline fallback (never a restart).
+pub const LAG_FALLBACK_MARKER: &str = "amphion-lag-fallback";
+
+/// Env override for tests/hosts that want a different threshold.
+pub fn max_lag_ms_from_env() -> u64 {
+    std::env::var("XENON_AMPHION_MAX_LAG_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(MAX_LAG_MS_DEFAULT)
+}
+
+/// Pure frame-lag tracker. The server stamps numeric `frame` on every JSON
+/// event; `lag_ms = (sent - server_frame) * frame_ms`. Recovery resets the
+/// sustain window. Non-numeric frames are ignored.
+#[derive(Debug, Clone)]
+pub struct LagTracker {
+    max_lag_ms: u64,
+    sent_frames: u64,
+    server_frame: Option<u64>,
+    over_since: Option<std::time::Instant>,
+}
+
+impl LagTracker {
+    pub fn new(max_lag_ms: u64) -> Self {
+        Self {
+            max_lag_ms,
+            sent_frames: 0,
+            server_frame: None,
+            over_since: None,
+        }
+    }
+
+    pub fn set_sent_frames(&mut self, sent: u64) {
+        self.sent_frames = sent;
+    }
+
+    pub fn note_event(&mut self, value: &Value) {
+        if let Some(frame) = value.get("frame").and_then(Value::as_u64) {
+            self.server_frame = Some(self.server_frame.map_or(frame, |prev| prev.max(frame)));
+        }
+    }
+
+    pub fn lag_ms(&self) -> u64 {
+        match self.server_frame {
+            Some(frame) => self
+                .sent_frames
+                .saturating_sub(frame)
+                .saturating_mul(FRAME_MS as u64),
+            None => 0, // no server signal yet: never a false fallback
+        }
+    }
+
+    /// Returns whole seconds behind once lag stayed above the threshold for
+    /// [`MAX_LAG_SUSTAIN_MS`].
+    pub fn update(&mut self, now: std::time::Instant) -> Option<u64> {
+        if self.server_frame.is_none() || self.lag_ms() <= self.max_lag_ms {
+            self.over_since = None;
+            return None;
+        }
+        let since = *self.over_since.get_or_insert(now);
+        (now.duration_since(since) >= Duration::from_millis(MAX_LAG_SUSTAIN_MS))
+            .then(|| self.lag_ms() / 1000)
+    }
+}
+
+fn is_lag_fallback(error: &anyhow::Error) -> bool {
+    error.to_string() == LAG_FALLBACK_MARKER
+}
+
 // ------------------------------------------------------------ session driver
 
 type AmphionWsStream =
@@ -1071,6 +1181,11 @@ pub async fn run_once_ws(
 
     let session_started = Arc::new(AtomicBool::new(false));
     let audio_stop = Arc::new(AtomicBool::new(false));
+    let sent_frames = Arc::new(AtomicU64::new(0));
+    let mut lag = LagTracker::new(max_lag_ms_from_env());
+    let mut lag_notice_sent = false;
+    let mut lag_interval = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
+    lag_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut output_sample_rate: Option<u32> = None;
 
     flush_stop(&output_sink, &tts, &speaking);
@@ -1084,6 +1199,7 @@ pub async fn run_once_ws(
 
         let audio_sink = sink.clone();
         let audio_stop_tx = audio_stop.clone();
+        let sent_frames_tx = sent_frames.clone();
         // REQUIRED: forward every captured frame, including silence, with no
         // VAD gating. The AmphionLive server is frame-driven — it only steps
         // the model when binary audio arrives — so withholding silent frames
@@ -1100,6 +1216,7 @@ pub async fn run_once_ws(
                         {
                             break;
                         }
+                        sent_frames_tx.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(_) => break,
                 }
@@ -1126,6 +1243,7 @@ pub async fn run_once_ws(
                                         continue;
                                     }
                                 };
+                                lag.note_event(&raw);
                                 if raw.get("type").and_then(Value::as_str) == Some("session.ready") {
                                     let input_rate = raw.get("input_sample_rate").and_then(Value::as_u64).unwrap_or(0);
                                     if input_rate != INPUT_SAMPLE_RATE_HZ as u64 {
@@ -1215,6 +1333,21 @@ pub async fn run_once_ws(
                                 bail!("AmphionLive websocket closed before session end");
                             }
                             _ => {}
+                        }
+                    }
+                    _ = lag_interval.tick() => {
+                        if !lag_notice_sent {
+                            lag.set_sent_frames(sent_frames.load(Ordering::SeqCst));
+                            if let Some(seconds) = lag.update(std::time::Instant::now()) {
+                                lag_notice_sent = true;
+                                emit_notice(
+                                    &app,
+                                    &format!(
+                                        "AmphionLive can't keep up on this Mac ({seconds} s behind) - switching to the standard voice pipeline; try a smaller model size"
+                                    ),
+                                );
+                                bail!(LAG_FALLBACK_MARKER);
+                            }
                         }
                     }
                     _ = end_rx.recv() => break,
@@ -1709,10 +1842,8 @@ impl Amphion {
                     return AmphionRunOutcome::PipelineFallback;
                 }
             };
-            let session_start = session_start_message(
-                &instructions_with_session_context(&cfg.system_prompt),
-                memories,
-            );
+            let session_start =
+                session_start_message(&session_instructions_live(&cfg.system_prompt), memories);
             match Self::run_once(
                 &ws_url,
                 session_start,
@@ -1730,6 +1861,12 @@ impl Amphion {
                 Ok(()) => {
                     server.kill().await;
                     return AmphionRunOutcome::SessionEnd;
+                }
+                // Sustained server lag already emitted its single notice;
+                // fall back directly, never restart a server that can't keep up.
+                Err(e) if is_lag_fallback(&e) => {
+                    server.kill().await;
+                    return AmphionRunOutcome::PipelineFallback;
                 }
                 Err(e) if restarts < RESTART_MAX => {
                     restarts += 1;
@@ -2123,6 +2260,74 @@ mod tests {
         let combined = instructions_with_session_context("BASE PROMPT");
         assert!(combined.starts_with("BASE PROMPT\n\nCurrent context"), "{combined}");
         assert!(instructions_with_session_context("  ").starts_with("Current context"));
+    }
+
+    #[test]
+    fn session_instructions_delegation_first_prompt_intact_context_last() {
+        use chrono::TimeZone;
+        let naive = chrono::NaiveDateTime::parse_from_str("2026-12-09T14:32:05", "%Y-%m-%dT%H:%M:%S")
+            .unwrap();
+        let now = chrono::Local.from_local_datetime(&naive).single().unwrap();
+        let out = session_instructions("BASE PROMPT", now, "Europe/London", "en-GB");
+        assert!(out.starts_with(DELEGATION_BLOCK), "{out}");
+        assert!(out.contains("\n\nBASE PROMPT\n\n"), "{out}");
+        assert!(out.ends_with(&session_context_block(now, "Europe/London", "en-GB")), "{out}");
+        assert!(out.find(DELEGATION_BLOCK).unwrap() < out.find("BASE PROMPT").unwrap());
+        assert!(out.find("BASE PROMPT").unwrap() < out.find("Current context").unwrap());
+        assert!(out.contains("`delegate`"), "{out}");
+        assert!(out.contains("You control the computer only through `delegate`"), "{out}");
+        let empty = session_instructions("", now, "UTC", "en-US");
+        assert!(empty.starts_with(DELEGATION_BLOCK));
+        assert!(empty.contains("Current context"));
+    }
+
+    #[test]
+    fn session_instructions_delegation_block_length_and_tool_name() {
+        assert!(DELEGATION_BLOCK.len() <= 900, "{}", DELEGATION_BLOCK.len());
+        assert!(DELEGATION_BLOCK.contains("MUST call the `delegate` tool"));
+        assert!(DELEGATION_BLOCK.contains("<tool_response>"));
+        assert!(DELEGATION_BLOCK.contains("background agent"));
+        assert!(DELEGATION_BLOCK.contains("small talk"));
+        assert!(DELEGATION_BLOCK.contains("Never claim"));
+        assert!(DELEGATION_BLOCK.lines().count() <= 6);
+    }
+
+    #[test]
+    fn lag_tracker_sustain_window_recovery_and_ignore_non_numeric() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let mut tracker = LagTracker::new(2_000);
+        // No server frame yet: never a false fallback.
+        tracker.set_sent_frames(100);
+        assert_eq!(tracker.lag_ms(), 0);
+        assert!(tracker.update(t0).is_none());
+
+        for bad in [
+            json!({"frame":"12"}),
+            json!({"frame":12.5}),
+            json!({"frame":null}),
+            json!({"frame":true}),
+            json!({"type":"stats"}),
+        ] {
+            tracker.note_event(&bad);
+        }
+        assert_eq!(tracker.lag_ms(), 0, "non-numeric frame accepted");
+
+        tracker.note_event(&json!({"type":"stats","frame":0}));
+        assert_eq!(tracker.lag_ms(), 8_000);
+        assert!(tracker.update(t0).is_none());
+        assert!(tracker.update(t0 + Duration::from_secs(9)).is_none());
+        assert_eq!(tracker.update(t0 + Duration::from_secs(10)), Some(8));
+
+        // Recovery: server catches up, sustain window resets.
+        tracker.note_event(&json!({"frame":100}));
+        assert_eq!(tracker.lag_ms(), 0);
+        assert!(tracker.update(t0 + Duration::from_secs(11)).is_none());
+        tracker.set_sent_frames(200);
+        tracker.note_event(&json!({"frame":101}));
+        assert_eq!(tracker.lag_ms(), 7_920);
+        assert!(tracker.update(t0 + Duration::from_secs(20)).is_none());
+        assert_eq!(tracker.update(t0 + Duration::from_secs(30)), Some(7));
     }
 
     #[test]

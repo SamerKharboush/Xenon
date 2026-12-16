@@ -10,7 +10,8 @@
 # long, unicode, multi, session_start, session_start_supervised,
 # session_start_unsupervised, first_audio, first_audio_total,
 # first_audio_mock_model, first_audio_overhead, barge_in, delegate,
-# kill_restart, restart, three_crashes, concurrency, soak, stress.
+# kill_restart, restart, three_crashes, concurrency, soak, stress,
+# lag_fallback, real_server, delegate_probe.
 #
 # Builds `amphion_stress` + `amphion_mock_server` and exports
 # `XENON_AMPHION_TEST_SERVER_BIN` (unless already set) so measured scenarios

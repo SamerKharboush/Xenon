@@ -111,6 +111,20 @@ amphion_live_real_pack_smoke -- --ignored`; Apple Silicon + full packs; verify
 `frontend_contract_sha256`, `amphionlive.json`, `mx.default_device`,
 `mac/run_wav.py`, real output, latency/RSS. No real-model claims without output.
 
+## Addendum (2026-12-16 — delegation block, lag fallback, pacing)
+
+Delegation block moved into `session.start.instructions` (block first, user
+prompt intact, live context last) because upstream `system_text()` returns
+early on non-empty instructions and otherwise never emits its delegation
+prompt; `Amphion::run` gained a production lag guard driven by the server's
+numeric `frame` (`lag_ms = (sent - server_frame) * frame_ms`, default `2 s`
+sustained `10 s`, single notice) that takes the existing per-session
+pipeline fallback instead of restarting a server that cannot keep up; real
+CI probe gained `--max-lead-frames 6` pacing and a `--delegate-probe`
+(5 delegate / 4 direct fixed utterances, precision/recall/accuracy,
+`xenon|none|legacy` variants), with an optional guarded 4B probe pinned by
+`workflow_dispatch size=4b`.
+
 ## Consequences
 
 - Keep existing pipeline voice; no shared config restore; per-session snapshot.

@@ -521,7 +521,13 @@ three crashes -> `PipelineFallback`, concurrent session rejection, and a
 real-time soak (80 ms audio frames in, 1 s periodic `memory` tool calls;
 mock drains client input concurrently so the client's send pipe cannot
 back up and inflate RSS — an earlier non-draining mock inflated soak RSS
-growth to 52%, all of it queued audio frames in the harness process).
+growth to 52%, all of it queued audio frames in the harness process). The
+suite also runs the lag-guard rows: a fast control (`AMPHION_MOCK_SLOW_MS=0`)
+must end `SessionEnd`, and a slow mock (`AMPHION_MOCK_SLOW_MS=300`) must take
+the existing `PipelineFallback` (`XENON_AMPHION_MAX_LAG_MS=2000`, 10 s
+sustain). The mock's `soak_realtime` scenario stamps a numeric `frame` every
+25 processed input frames, as upstream's `STATS_INTERVAL_FRAMES` does, so the
+lag tracker sees real frame progress instead of JSON-event counters.
 
 ### Results — full run (`scripts/stress/amphion-stress.sh`, exit 0)
 
@@ -628,6 +634,39 @@ GitHub `macos-15` VM, Apple Silicon; real model output. Pack `amphion-rt`
 | Xenon reply (time question, session-context block) | "It's 21:51 on Wednesday, December 9th, in UTC." — date/time context works; previous run without it answered "10:30 AM in the United States" |
 | Barge-in | not measurable on the VM — reply finished before the burst; server then closed the socket; unexplained |
 | Delegation via upstream run_wav (no Xenon instructions) | model replied "I can't open Safari…"; Xenon `delegate` path unverified on the real model |
+
+## AmphionLive delegation + lag guard (2026-12-16, local)
+
+Xenon now sends the delegation block first, the user prompt intact in the middle,
+and the live date/time context last in `session.start.instructions`, because a
+non-empty `instructions` makes upstream `system_text()` return early and skip its
+own delegation prompt. `session_instructions(...)` is pure (clock, timezone,
+locale injected) and `session_instructions_live` wires it from `Amphion::run`.
+
+Production lag guard: every JSON event's numeric `frame` is tracked as
+`lag_ms = (sent - server_frame) * frame_ms`; only `> 2000 ms` sustained for
+`10 s` emits one notice and takes the existing per-session `PipelineFallback` —
+never a server restart. `XENON_AMPHION_MAX_LAG_MS` overrides the threshold.
+Mock `lag_fallback` rows prove both arms: fast control ends `SessionEnd` in
+328 ms; a 300 ms-per-frame mock takes `PipelineFallback` in 10,429 ms.
+
+| row | result | elapsed ms |
+| --- | --- | ---: |
+| `lag_no_fallback` | SessionEnd | 309 |
+| `lag_fallback` | PipelineFallback | 10436 |
+
+Real-server client pacing flags: `--max-lead-frames 6` (default; `0` = old
+pure real-time behavior) under env `AMPHION_REAL_MAX_LEAD_FRAMES`, and
+`--delegate-probe` with `--instructions-variant xenon|none|legacy`; the probe
+sends each fixed utterance in its own session via `input.text` role `user`,
+answers a canned `tool` result on `delegate`, prints one row per utterance plus
+precision/recall/accuracy, and exits 0 unless a protocol error occurred.
+CI smoke (`scripts/stress/amphion-real-smoke.sh`) runs the real client with
+`--max-lead-frames 6`, probes all three variants on 1.7B under a bounded
+`run_with_timeout`, and runs an optional guarded 4B probe only when
+`workflow_dispatch` selects `size=4b` (pinned manifest revision
+`3bba4cb7d70af540fda3fcaeba8b416eff425247`); build/release/licence jobs are
+untouched. Real 4B output is not measured on this host.
 
 ## v0.3.9 full-feature stress
 
